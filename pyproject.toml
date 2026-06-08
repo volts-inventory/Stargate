@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "stargate"
+description = "Turn a pile of nameless PDFs into a searchable, well-named archive — entirely on your own machine."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { file = "LICENSE" }
+authors = [{ name = "volts-inventory" }]
+keywords = ["pdf", "ocr", "llm", "rename", "archive", "local", "vision-language-model"]
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Topic :: Utilities",
+    "Topic :: Text Processing :: Indexing",
+]
+dynamic = ["version"]
+dependencies = [
+    "pdf2image",
+]
+
+[project.scripts]
+stargate = "stargate.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/volts-inventory/stargate"
+Repository = "https://github.com/volts-inventory/stargate"
+
+[tool.setuptools]
+packages = ["stargate"]
+
+[tool.setuptools.dynamic]
+version = { attr = "stargate.__version__" }
