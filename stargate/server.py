@@ -95,6 +95,15 @@ class ServerConfig:
     static_dir: str = ""
     read_only: bool = False
     token: str = ""
+    # Host header values to accept in addition to loopback. Empty means "accept
+    # any", which is the only workable default for a non-loopback bind: the
+    # operator may reach the server by IP, by hostname, or through a proxy, and
+    # guessing wrong would lock them out. Setting it turns Host into a
+    # allowlist, which is what closes off DNS rebinding.
+    allow_hosts: List[str] = field(default_factory=list)
+    # Extra origins allowed to make state-changing requests, for the case where
+    # something else (a reverse proxy on another name) fronts this server.
+    allow_origins: List[str] = field(default_factory=list)
     # Defaults offered to the import form, so the UI opens on the same settings
     # the CLI would use.
     provider: str = field(default_factory=default_provider)
@@ -106,6 +115,23 @@ class ServerConfig:
 
     def resolved_tags(self) -> str:
         return self.tags_file or tags_mod.default_path(self.manifest)
+
+    def exposed(self) -> bool:
+        """True when this server is reachable from outside the machine."""
+        return self.host not in LOOPBACK
+
+    def allowed_host_names(self) -> Optional[set]:
+        """Host header names to accept, or ``None`` for "any".
+
+        Loopback is always in the set: an operator on the box should be able to
+        reach a LAN-bound server at ``localhost`` without listing it.
+        """
+        if not self.exposed():
+            return set(LOOPBACK)
+        if not self.allow_hosts:
+            return None
+        names = {h.strip().lower() for h in self.allow_hosts if h.strip()}
+        return names | set(LOOPBACK)
 
 
 def default_static_dir() -> str:
@@ -138,6 +164,43 @@ def _str_param(params: Dict[str, List[str]], name: str, default: str = "") -> st
 
 def _bool_param(params: Dict[str, List[str]], name: str) -> bool:
     return _str_param(params, name).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _host_name(raw: str) -> str:
+    """Bare lowercase hostname from a Host header, port and brackets stripped."""
+    raw = (raw or "").strip()
+    if not raw:
+        return "localhost"
+    if raw.startswith("["):  # [::1]:8765
+        return raw[1:].split("]", 1)[0].lower()
+    return raw.rsplit(":", 1)[0].lower() if raw.count(":") == 1 else raw.lower()
+
+
+def _same_origin(origin: str, host_header: str) -> bool:
+    """True when ``origin`` names the same host:port the request was sent to.
+
+    Comparing against the request's own Host is what makes the check work at
+    any address without an allowlist. Default ports are normalised so
+    ``http://box.lan`` and a ``Host: box.lan`` agree.
+    """
+    parsed = urllib.parse.urlparse(origin)
+    if not parsed.hostname:
+        return False
+    default_port = {"http": 80, "https": 443}.get(parsed.scheme)
+    origin_port = parsed.port or default_port
+    host_port_raw = ""
+    stripped = (host_header or "").strip()
+    if stripped.startswith("["):
+        _, _, rest = stripped.partition("]")
+        host_port_raw = rest.lstrip(":")
+    elif stripped.count(":") == 1:
+        host_port_raw = stripped.rsplit(":", 1)[1]
+    try:
+        host_port = int(host_port_raw) if host_port_raw else default_port
+    except ValueError:
+        return False
+    return (_host_name(host_header) == parsed.hostname.lower()
+            and origin_port == host_port)
 
 
 def _status_bucket(status: str) -> str:
@@ -518,29 +581,47 @@ class Handler(BaseHTTPRequestHandler):
     # -- guards --
 
     def _check_host(self) -> None:
-        """Reject a Host header that isn't the address we are bound to.
+        """Reject a Host header the operator hasn't said they'd use.
 
         A DNS-rebinding attack works by pointing an attacker-controlled name at
-        127.0.0.1 so a browser will send it same-origin requests. The requests
-        still carry that hostname, so refusing anything but the loopback names
-        we serve on is enough to break it.
+        the server's address so a browser will treat it as same-origin. Those
+        requests still carry the attacker's hostname, so restricting Host
+        breaks the attack.
+
+        For a loopback bind that restriction is free -- the only valid names are
+        the loopback ones. For an exposed bind it cannot be guessed, so it is
+        opt-in via ``--allow-host``; a token protects an exposed server just as
+        well, since the attacker's page cannot read one.
         """
-        if self.api.cfg.host not in LOOPBACK:
-            return  # deliberately exposed; the operator owns this decision
+        allowed = self.api.cfg.allowed_host_names()
+        if allowed is None:
+            return
         host = (self.headers.get("Host") or "").strip()
-        name = host.rsplit(":", 1)[0] if host.count(":") <= 1 else host.rsplit("]", 1)[0]
-        name = name.strip("[]") or "localhost"
-        if name not in LOOPBACK:
+        if _host_name(host) not in allowed:
             raise ApiError(HTTPStatus.FORBIDDEN, f"unexpected Host header: {host!r}")
 
     def _check_origin(self) -> None:
-        """Refuse a state-changing request that came from another origin."""
+        """Refuse a state-changing request that came from another origin.
+
+        "Another origin" means genuinely another one -- not merely "not
+        localhost". The comparison is against this request's own ``Host``, so
+        the app works unchanged whether it is reached at ``127.0.0.1:8765``, at
+        ``192.168.1.50:8765`` over the LAN, or through a proxy, while a page on
+        any other site is still refused.
+        """
         origin = (self.headers.get("Origin") or "").strip()
         if not origin or origin == "null":
             return  # non-browser client (curl, tests) or a same-origin form
-        hostname = urllib.parse.urlparse(origin).hostname or ""
-        if hostname not in LOOPBACK:
-            raise ApiError(HTTPStatus.FORBIDDEN, f"cross-origin request from {origin}")
+        if origin.rstrip("/").lower() in {
+                o.rstrip("/").lower() for o in self.api.cfg.allow_origins}:
+            return
+        if _same_origin(origin, self.headers.get("Host") or ""):
+            return
+        # A loopback origin is always us: the Vite dev server proxies to this
+        # process, and a proxy hop can leave Host and Origin disagreeing.
+        if (urllib.parse.urlparse(origin).hostname or "") in LOOPBACK:
+            return
+        raise ApiError(HTTPStatus.FORBIDDEN, f"cross-origin request from {origin}")
 
     def _check_token(self, params: Dict[str, List[str]]) -> None:
         """Require the bearer token on API routes.
@@ -799,12 +880,8 @@ def make_server(cfg: ServerConfig,
 def serve(cfg: ServerConfig) -> int:
     """Run the server until interrupted. Returns a process exit code."""
     httpd = make_server(cfg)
-    if cfg.host not in LOOPBACK:
-        log.warning(
-            "serving on %s, which is NOT loopback: anyone who can reach this "
-            "address can read your archive and start import runs. Use --token, "
-            "or --read-only, or bind 127.0.0.1.", cfg.host,
-        )
+    if cfg.exposed():
+        _warn_about_exposure(cfg)
     url = f"http://{_display_host(cfg.host)}:{cfg.port}/"
     log.info("stargate %s serving %s", __version__, url)
     log.info("manifest=%s output=%s%s", os.path.abspath(cfg.manifest),
@@ -823,13 +900,53 @@ def serve(cfg: ServerConfig) -> int:
     return 0
 
 
+def _warn_about_exposure(cfg: ServerConfig) -> None:
+    """Say plainly what binding off-loopback means, and what is still missing."""
+    log.warning(
+        "serving on %s, which is reachable from the network: anyone who can "
+        "reach it can read your archive%s.", cfg.host,
+        "" if cfg.read_only else " and start import runs that read and write files",
+    )
+    if not cfg.token:
+        log.warning(
+            "no --token is set, so there is no authentication at all. Pass "
+            "--token to require one (the printed URL carries it), and/or "
+            "--read-only to refuse every write.",
+        )
+    if cfg.allowed_host_names() is None:
+        log.warning(
+            "no --allow-host is set, so any Host header is accepted. Pass "
+            "--allow-host <name-or-ip> (repeatable) with the address you "
+            "actually browse to, to close off DNS rebinding.",
+        )
+
+
 def _display_host(host: str) -> str:
-    if host in {"0.0.0.0", ""}:
+    """A host you can actually put in a URL, resolving wildcard binds."""
+    if host in {"0.0.0.0", "::", ""}:
+        lan = _lan_address()
+        if lan:
+            return f"[{lan}]" if ":" in lan else lan
         return DEFAULT_HOST
-    if host == "::":
-        return "[::1]"
     try:
         socket.inet_pton(socket.AF_INET6, host)
         return f"[{host}]"
     except OSError:
         return host
+
+
+def _lan_address() -> str:
+    """This machine's primary outbound IP, for printing a usable URL.
+
+    Connecting a UDP socket sends nothing; it just asks the routing table which
+    local address would be used to reach the outside world. That is the address
+    another machine on the LAN should aim at.
+    """
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect(("192.0.2.1", 9))  # TEST-NET-1: reserved, never routed
+        return sock.getsockname()[0]
+    except OSError:
+        return ""
+    finally:
+        sock.close()

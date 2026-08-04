@@ -264,9 +264,9 @@ def _build_dispatcher(handlers: Dict[str, Callable[[argparse.Namespace], int]],
         sv = sub.add_parser(
             "serve", help="run the local web app (JSON API + React UI)")
         sv.add_argument("--host", default=server_mod.DEFAULT_HOST,
-                        help="bind address (default: %(default)s); anything "
-                             "other than loopback exposes the archive and the "
-                             "ability to start runs")
+                        help="bind address (default: %(default)s); use 0.0.0.0 "
+                             "to serve the LAN, which exposes the archive and "
+                             "the ability to start runs -- pair it with --token")
         sv.add_argument("--port", type=int, default=server_mod.DEFAULT_PORT,
                         help="bind port (default: %(default)s); 0 picks a free one")
         sv.add_argument("--manifest", default=Config.manifest,
@@ -286,7 +286,18 @@ def _build_dispatcher(handlers: Dict[str, Callable[[argparse.Namespace], int]],
         sv.add_argument("--read-only", action="store_true",
                         help="refuse every mutating request: no imports, no tag edits")
         sv.add_argument("--token", default="",
-                        help="require this bearer token on every request")
+                        help="require this bearer token on every API request; "
+                             "strongly recommended with a non-loopback --host")
+        sv.add_argument("--allow-host", dest="allow_hosts", action="append",
+                        default=[], metavar="NAME",
+                        help="Host header to accept besides loopback, e.g. the "
+                             "LAN IP or hostname you browse to (repeatable); "
+                             "setting it closes off DNS rebinding")
+        sv.add_argument("--allow-origin", dest="allow_origins", action="append",
+                        default=[], metavar="ORIGIN",
+                        help="extra origin allowed to make changes, e.g. "
+                             "https://stargate.example.com when a reverse "
+                             "proxy fronts this server (repeatable)")
         sv.add_argument("--provider", default=Config.provider,
                         help="provider preselected in the import form "
                              "(default: %(default)s)")
@@ -680,6 +691,8 @@ def _serve(args: argparse.Namespace) -> int:
         static_dir=static_dir,
         read_only=args.read_only,
         token=args.token,
+        allow_hosts=list(args.allow_hosts or []),
+        allow_origins=list(args.allow_origins or []),
         provider=args.provider,
         model=args.model,
         input_dir=args.input_dir,

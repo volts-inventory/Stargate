@@ -283,18 +283,78 @@ imports would interleave their writes.
 stargate serve --port 9000 -o ./renamed     # match the archive you actually built
 stargate serve --read-only                   # browse and search; refuse every write
 stargate serve --token "$(openssl rand -hex 16)"   # require a bearer token
-stargate serve --host 0.0.0.0 --token …      # expose it (read the warning below)
 ```
 
 > [!IMPORTANT]
 > The web app can start import runs, which read any folder you name and write renamed
 > copies. It therefore binds `127.0.0.1` by default and is built to stay reachable only
-> by you: it rejects requests whose `Host` header isn't loopback (which is what defeats
-> DNS rebinding), rejects state-changing requests carrying a cross-origin `Origin`, and
-> serves documents only from `--output-dir` after resolving symlinks — so neither a
-> crafted URL nor a tampered manifest can read a file elsewhere. If you bind a
-> non-loopback address, it says so loudly; pair that with `--token`, `--read-only`, or
-> both.
+> by you: it restricts the `Host` header (which is what defeats DNS rebinding), refuses
+> state-changing requests from another origin, and serves documents only from
+> `--output-dir` after resolving symlinks — so neither a crafted URL nor a tampered
+> manifest can read a file elsewhere.
+
+### Serving it on your LAN
+
+To reach the app from another machine, bind an address other than loopback:
+
+```bash
+stargate serve --host 0.0.0.0 \
+    --token "$(openssl rand -hex 16)" \
+    --allow-host 192.168.1.50
+```
+
+It prints the URL to open, token included — the app stashes the token and strips it
+from the address bar, so that link is all you need to hand to your laptop:
+
+```console
+Stargate web app: http://192.168.1.50:8765/?token=6f1c…
+```
+
+Nothing else changes: same-origin is judged against the request's own `Host`, so the
+app works identically at `127.0.0.1`, at a LAN IP, or behind a proxy, while a page on
+any other site is still refused.
+
+Two flags matter once you are off loopback, and `serve` warns at startup for each one
+you leave unset:
+
+| Flag | Why |
+| --- | --- |
+| `--token TOKEN` | There is otherwise **no authentication at all** — anyone who can reach the port can read the archive and start runs. Required on every `/api/` request; the app shell is exempt so the page can load. |
+| `--allow-host NAME` | Pins the `Host` headers you accept (repeatable; loopback is always allowed). Without it any `Host` is accepted, which leaves DNS rebinding open: a hostile page can point its own domain at your server's address and drive it from a visitor's browser. List the IP or hostname you actually browse to. |
+
+Add `--read-only` if the other machine only needs to search and read — it refuses every
+write, imports included. And `--allow-origin https://stargate.example.com` if a reverse
+proxy fronts the server under a different name.
+
+> [!WARNING]
+> A token in a URL is fine on a home LAN over plain HTTP, but it is *not* a substitute
+> for TLS on an untrusted network — the token and your document text both cross the wire
+> in the clear. Put it behind a reverse proxy with HTTPS, or over a VPN/Tailscale, before
+> exposing it beyond a network you control. Do not port-forward it to the internet.
+
+Running it as a service on a Linux box:
+
+```ini
+# /etc/systemd/system/stargate.service
+[Unit]
+Description=Stargate archive web app
+After=network-online.target
+
+[Service]
+User=you
+WorkingDirectory=/srv/stargate          # where manifest.csv lives
+Environment=STARGATE_TOKEN=…            # keep the token out of the process list
+ExecStart=/usr/local/bin/stargate serve --host 0.0.0.0 \
+    --allow-host stargate.lan --token ${STARGATE_TOKEN}
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+`serve` holds no state of its own, so restarting it is always safe: the archive is the
+files on disk. The one thing a restart drops is the run history in the **Runs** view —
+any import that was in flight is signalled and stopped with it, and stays resumable.
 
 ### Hacking on the UI
 
@@ -402,7 +462,14 @@ the PDFs, edits tags, and starts import runs, so it needs the Python process run
 On its default `127.0.0.1` binding, yes: only processes on your machine can reach it, and it
 refuses requests that don't look like they came from your own browser tab on that address.
 Because it *can* start import runs, treat any non-loopback `--host` as publishing the archive
-— add `--token`, or `--read-only`, or don't. See the [warning above](#web-app).
+— add `--token` and `--allow-host`, and `--read-only` if the other machine only reads. See
+[Serving it on your LAN](#serving-it-on-your-lan).
+
+**Can I run `serve` on my server and use it from my laptop?**
+Yes — `stargate serve --host 0.0.0.0 --token … --allow-host <your-server>`, then open the URL
+it prints. Everything runs on the server, including the model, so the laptop only needs a
+browser. Keep it to a network you trust, or put HTTPS in front of it; see
+[Serving it on your LAN](#serving-it-on-your-lan).
 
 **Do I need Node.js?**
 Only to build or hack on the web UI. The CLI has no Node dependency at all, and `stargate
