@@ -78,7 +78,8 @@ $ stargate query "remote viewing"
   `stargate verify` re-hashes the archive to prove it's intact.
 - **Browser front end.** `stargate serve` runs a local React app over the same archive:
   search it, read the PDFs, edit tags, start an import and watch it rename files live.
-  It binds `127.0.0.1` and needs no cloud account, exactly like the CLI.
+  It binds `127.0.0.1` and needs no cloud account, exactly like the CLI; bind it to the
+  LAN instead and it puts a password in front.
 - **Yours to shape.** Custom filename templates, casing styles, category subfolders, glob
   include/exclude filters, size caps, custom prompts, JSON sidecars, and a content-addressed
   storage layout — all opt-in flags.
@@ -250,7 +251,8 @@ touched.
 ## Web app
 
 `stargate serve` puts a browser front end on the archive — a React app served by a
-small stdlib HTTP server, with no framework, no cloud service, and no account. It is
+small stdlib HTTP server, with no framework, no cloud service, and no account anywhere
+but your own machine. It is
 the same local tool with a different surface: everything it shows comes from
 `manifest.csv`, the SQLite index, and `tags.csv`, and everything it changes goes
 through the same code the CLI calls.
@@ -272,6 +274,9 @@ What it gives you over `browse`:
   streamed over Server-Sent Events. Cancel behaves exactly like Ctrl-C, so a cancelled
   run stays resumable.
 - **Verify** — run the audit and read the drift report as a table.
+- **Add it to a phone's home screen** — the app ships an icon and a web manifest, so
+  "Add to Home Screen" on iOS or Android gives you a standalone launcher rather than a
+  bookmark.
 
 Runs happen in a child process — the same `stargate import` you could have typed. The
 server never loads a model itself, so a hung run can be cancelled without taking the UI
@@ -282,7 +287,7 @@ imports would interleave their writes.
 ```bash
 stargate serve --port 9000 -o ./renamed     # match the archive you actually built
 stargate serve --read-only                   # browse and search; refuse every write
-stargate serve --token "$(openssl rand -hex 16)"   # require a bearer token
+stargate serve --host 0.0.0.0                # reachable on the LAN; turns on the login
 ```
 
 > [!IMPORTANT]
@@ -298,37 +303,57 @@ stargate serve --token "$(openssl rand -hex 16)"   # require a bearer token
 To reach the app from another machine, bind an address other than loopback:
 
 ```bash
-stargate serve --host 0.0.0.0 \
-    --token "$(openssl rand -hex 16)" \
-    --allow-host 192.168.1.50
+stargate serve --host 0.0.0.0 --allow-host 192.168.1.50
 ```
 
-It prints the URL to open, token included — the app stashes the token and strips it
-from the address bar, so that link is all you need to hand to your laptop:
+Binding off loopback turns on a **sign-in page**. The first account is `admin` /
+`changeme`, and it makes you replace that before the app opens:
 
 ```console
-Stargate web app: http://192.168.1.50:8765/?token=6f1c…
+Stargate web app: http://192.168.1.50:8765/
 ```
 
 Nothing else changes: same-origin is judged against the request's own `Host`, so the
 app works identically at `127.0.0.1`, at a LAN IP, or behind a proxy, while a page on
 any other site is still refused.
 
-Two flags matter once you are off loopback, and `serve` warns at startup for each one
-you leave unset:
+#### The sign-in
 
-| Flag | Why |
+One account, one password, hashed with PBKDF2-SHA256 and stored in `auth.json` beside
+the manifest. The session is an HMAC-signed `HttpOnly` cookie; changing the password
+invalidates every session already open, and repeated failures from one address are
+rate-limited. Sign out from the sidebar.
+
+| Variable | Effect |
 | --- | --- |
-| `--token TOKEN` | There is otherwise **no authentication at all** — anyone who can reach the port can read the archive and start runs. Required on every `/api/` request; the app shell is exempt so the page can load. |
-| `--allow-host NAME` | Pins the `Host` headers you accept (repeatable; loopback is always allowed). Without it any `Host` is accepted, which leaves DNS rebinding open: a hostile page can point its own domain at your server's address and drive it from a visitor's browser. List the IP or hostname you actually browse to. |
+| `STARGATE_AUTH` | `1` forces the login on for a loopback run; `0` turns it off for a bind that is already behind something else — an authenticating reverse proxy, or a Tailscale-only interface. Otherwise: on when off loopback. |
+| `STARGATE_AUTH_PASSWORD` | Seeds the first password instead of `changeme`, so a container never comes up on a known one. |
+| `STARGATE_ADMIN_USERNAME` | The account name. Default `admin`. |
+| `STARGATE_AUTH_DIR` | Where `auth.json` lives, if not beside the manifest. |
+| `STARGATE_COOKIE_SECURE` | Adds `Secure` to the session cookie. Set it only with TLS in front — on plain HTTP the cookie would never come back and you would be locked out. |
+| `STARGATE_SESSION_MAX_AGE_S` | Session lifetime. Default 7 days. |
+
+A loopback-only run has no login: the bind is already the boundary there, and a password
+would be pure friction.
+
+`--token` is still there, unchanged, and still satisfies every API check — it is how a
+script or `curl` authenticates, and it needs no cookie jar. What it is no longer is how a
+*person* gets in: a browser cannot put an `Authorization` header on the `<script>` tags
+of the app shell, and `EventSource` cannot set headers at all, which is why the token
+used to have to travel in the query string. A cookie has neither problem.
+
+`--allow-host NAME` still matters, and `serve` still warns when it is unset: without it
+any `Host` header is accepted, which leaves DNS rebinding open — a hostile page can point
+its own domain at your server's address and drive it from a visitor's browser. List the
+IP or hostname you actually browse to (repeatable; loopback is always allowed).
 
 Add `--read-only` if the other machine only needs to search and read — it refuses every
 write, imports included. And `--allow-origin https://stargate.example.com` if a reverse
 proxy fronts the server under a different name.
 
 > [!WARNING]
-> A token in a URL is fine on a home LAN over plain HTTP, but it is *not* a substitute
-> for TLS on an untrusted network — the token and your document text both cross the wire
+> A password over plain HTTP is fine on a home LAN, but it is *not* a substitute for TLS
+> on an untrusted network — the password and your document text both cross the wire
 > in the clear. Put it behind a reverse proxy with HTTPS, or over a VPN/Tailscale, before
 > exposing it beyond a network you control. Do not port-forward it to the internet.
 
@@ -342,10 +367,10 @@ After=network-online.target
 
 [Service]
 User=you
-WorkingDirectory=/srv/stargate          # where manifest.csv lives
-Environment=STARGATE_TOKEN=…            # keep the token out of the process list
+WorkingDirectory=/srv/stargate          # where manifest.csv (and auth.json) live
+Environment=STARGATE_AUTH_PASSWORD=…    # seeds the first password, not "changeme"
 ExecStart=/usr/local/bin/stargate serve --host 0.0.0.0 \
-    --allow-host stargate.lan --token ${STARGATE_TOKEN}
+    --allow-host stargate.lan
 Restart=on-failure
 
 [Install]
