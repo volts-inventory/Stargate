@@ -411,6 +411,132 @@ def test_http_streams_run_events_as_sse(archive):
     assert payloads[-1]["status"] == runs_mod.DONE
 
 
+# --- serving beyond loopback ------------------------------------------------
+
+def test_same_origin_is_recognised_at_any_address():
+    # The check compares Origin to the request's own Host, so the app works
+    # unchanged at a LAN address without anything being allowlisted.
+    assert server._same_origin("http://192.168.1.50:8765", "192.168.1.50:8765")
+    assert server._same_origin("http://box.lan", "box.lan")  # default port 80
+    assert server._same_origin("https://stargate.example.com", "stargate.example.com")
+    assert server._same_origin("http://[fd00::1]:8765", "[fd00::1]:8765")
+
+
+def test_a_different_origin_is_not_same_origin():
+    assert not server._same_origin("http://evil.example.com", "192.168.1.50:8765")
+    assert not server._same_origin("http://192.168.1.50:9999", "192.168.1.50:8765")
+    assert not server._same_origin("http://192.168.1.51:8765", "192.168.1.50:8765")
+    assert not server._same_origin("not-a-url", "192.168.1.50:8765")
+
+
+def test_host_names_are_unrestricted_on_an_exposed_bind_by_default(archive):
+    # An operator may reach a LAN server by IP, by hostname, or via a proxy;
+    # guessing would lock them out, so this is opt-in instead.
+    cfg = _cfg(archive, host="0.0.0.0")
+    assert cfg.exposed() is True
+    assert cfg.allowed_host_names() is None
+
+
+def test_allow_host_turns_host_into_an_allowlist(archive):
+    cfg = _cfg(archive, host="0.0.0.0", allow_hosts=["Box.LAN", "192.168.1.50"])
+    allowed = cfg.allowed_host_names()
+    assert "box.lan" in allowed and "192.168.1.50" in allowed
+    assert "localhost" in allowed  # reachable from the box itself, unlisted
+    assert "evil.example.com" not in allowed
+
+
+def test_a_loopback_bind_is_always_restricted(archive):
+    assert _cfg(archive).allowed_host_names() == set(server.LOOPBACK)
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("192.168.1.50:8765", "192.168.1.50"),
+    ("box.lan", "box.lan"),
+    ("BOX.LAN:80", "box.lan"),
+    ("[fd00::1]:8765", "fd00::1"),
+    ("", "localhost"),
+])
+def test_host_header_parsing(raw, expected):
+    assert server._host_name(raw) == expected
+
+
+@pytest.fixture
+def lan(archive):
+    """A server that believes it is exposed, bound to loopback for the test."""
+    cfg = _cfg(archive)
+    httpd = server.make_server(cfg)
+    cfg.host = "0.0.0.0"  # exposed semantics, still only reachable locally here
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{httpd.server_address[1]}", cfg
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+
+
+def test_exposed_server_accepts_a_same_origin_mutation(lan):
+    base, _ = lan
+    request = urllib.request.Request(
+        f"{base}/api/documents/bbbb/tags",
+        data=b'{"tag": "from-the-lan"}',
+        headers={"Origin": base, "Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=10) as response:
+        assert json.loads(response.read().decode("utf-8"))["tags"] == ["from-the-lan"]
+
+
+def test_exposed_server_still_refuses_a_foreign_origin(lan):
+    base, _ = lan
+    request = urllib.request.Request(
+        f"{base}/api/documents/bbbb/tags",
+        data=b'{"tag": "x"}',
+        headers={"Origin": "http://evil.example.com",
+                 "Content-Type": "application/json"},
+        method="POST",
+    )
+    with pytest.raises(urllib.error.HTTPError) as exc:
+        urllib.request.urlopen(request, timeout=10)
+    assert exc.value.code == 403
+
+
+def test_exposed_server_accepts_any_host_until_allow_host_is_set(lan):
+    base, cfg = lan
+    status, _ = _get(f"{base}/api/health", headers={"Host": "box.lan"})
+    assert status == 200
+
+    cfg.allow_hosts = ["box.lan"]
+    status, _ = _get(f"{base}/api/health", headers={"Host": "box.lan"})
+    assert status == 200
+    with pytest.raises(urllib.error.HTTPError) as exc:
+        _get(f"{base}/api/health", headers={"Host": "rebound.example.com"})
+    assert exc.value.code == 403
+
+
+def test_allow_origin_permits_a_proxied_front_end(lan):
+    base, cfg = lan
+    cfg.allow_origins = ["https://stargate.example.com"]
+    request = urllib.request.Request(
+        f"{base}/api/documents/cccc/tags",
+        data=b'{"tag": "proxied"}',
+        headers={"Origin": "https://stargate.example.com/",
+                 "Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=10) as response:
+        assert response.status == 200
+
+
+def test_display_host_resolves_a_wildcard_bind():
+    shown = server._display_host("0.0.0.0")
+    assert shown != "0.0.0.0"  # never print an address nobody can browse to
+    assert shown
+    assert server._display_host("192.168.1.50") == "192.168.1.50"
+    assert server._display_host("fd00::1") == "[fd00::1]"
+
+
 @pytest.fixture
 def guarded(archive):
     httpd = server.make_server(_cfg(archive, token="s3cret"))
