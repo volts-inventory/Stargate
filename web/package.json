@@ -1,0 +1,22 @@
+{
+  "name": "stargate-web",
+  "private": true,
+  "version": "0.2.0",
+  "type": "module",
+  "description": "React front end for the Stargate PDF archive, served by `stargate serve`.",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@tanstack/react-query": "^5.62.7",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "react-router-dom": "^7.1.1"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^4.3.4",
+    "vite": "^6.0.7"
+  }
+}

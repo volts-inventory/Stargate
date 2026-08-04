@@ -83,6 +83,22 @@ verify, undo, stats) never spin it up. Logs are written to
 EOF
 }
 
+# The web UI is optional: `stargate serve` exposes its JSON API with or without
+# a built bundle, and everything else works with no Node at all. So this step is
+# skipped when npm is absent, and a failure here never fails the install.
+build_web_ui() {
+    [ -d "$HERE/web" ] || return 0
+    if ! command -v npm >/dev/null 2>&1; then
+        echo "==> Skipping the web UI: npm not found (\`stargate serve\` will still"
+        echo "    serve its JSON API; run 'cd web && npm install && npm run build'"
+        echo "    later to add the browser app)."
+        return 0
+    fi
+    echo "==> Building the web UI (web/dist)"
+    (cd "$HERE/web" && npm install --no-audit --no-fund && npm run build) \
+        || echo "  web UI build failed; \`stargate serve\` will still serve its JSON API." >&2
+}
+
 case "$(uname -s)" in
     Darwin) install_macos ;;
     Linux)  install_linux ;;
@@ -91,3 +107,5 @@ case "$(uname -s)" in
         exit 1
         ;;
 esac
+
+build_web_ui
