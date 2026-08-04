@@ -286,8 +286,9 @@ def _build_dispatcher(handlers: Dict[str, Callable[[argparse.Namespace], int]],
         sv.add_argument("--read-only", action="store_true",
                         help="refuse every mutating request: no imports, no tag edits")
         sv.add_argument("--token", default="",
-                        help="require this bearer token on every API request; "
-                             "strongly recommended with a non-loopback --host")
+                        help="bearer token accepted on API requests, for "
+                             "scripts and curl; a person signs in instead, "
+                             "which a non-loopback --host turns on by itself")
         sv.add_argument("--allow-host", dest="allow_hosts", action="append",
                         default=[], metavar="NAME",
                         help="Host header to accept besides loopback, e.g. the "

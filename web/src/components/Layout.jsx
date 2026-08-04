@@ -48,6 +48,22 @@ export default function Layout() {
           ))}
         </nav>
 
+        {config?.auth ? (
+          // In the nav block rather than the footer: the footer is hidden on
+          // narrow screens, which is exactly where a home-screen shortcut runs.
+          <button
+            type="button"
+            className="link"
+            style={{ alignSelf: 'flex-start', padding: '0 0.6rem' }}
+            onClick={async () => {
+              await api.logout()
+              window.location.href = '/'
+            }}
+          >
+            Sign out
+          </button>
+        ) : null}
+
         <div className="sidebar-foot">
           {config?.read_only ? (
             <p className="pill neutral" style={{ marginBottom: '0.75rem' }}>

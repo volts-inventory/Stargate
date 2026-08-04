@@ -106,6 +106,17 @@ export const api = {
     request('/api/runs', { method: 'POST', body: JSON.stringify(body) }),
   cancelRun: (id) =>
     request(`/api/runs/${encodeURIComponent(id)}/cancel`, { method: 'POST' }),
+
+  // Clears the session cookie. The token, if one was pasted into the URL, is
+  // dropped too -- otherwise signing out would leave this tab still authorised.
+  logout: async () => {
+    try {
+      await request('/api/logout', { method: 'POST' })
+    } finally {
+      sessionStorage.removeItem(TOKEN_KEY)
+      token = ''
+    }
+  },
 }
 
 export function fileUrl(path) {
