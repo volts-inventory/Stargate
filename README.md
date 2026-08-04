@@ -47,6 +47,7 @@ $ stargate query "remote viewing"
 - [Install](#install)
 - [How it works](#how-it-works)
 - [Subcommands](#subcommands)
+- [Web app](#web-app)
 - [Configuration](#configuration)
 - [FAQ](#faq)
 - [License](#license)
@@ -75,6 +76,9 @@ $ stargate query "remote viewing"
 - **Daemon mode.** `stargate watch` polls a folder and imports new drops as they land.
 - **Reversible.** `stargate undo` deletes everything a run produced (and prunes the manifest);
   `stargate verify` re-hashes the archive to prove it's intact.
+- **Browser front end.** `stargate serve` runs a local React app over the same archive:
+  search it, read the PDFs, edit tags, start an import and watch it rename files live.
+  It binds `127.0.0.1` and needs no cloud account, exactly like the CLI.
 - **Yours to shape.** Custom filename templates, casing styles, category subfolders, glob
   include/exclude filters, size caps, custom prompts, JSON sidecars, and a content-addressed
   storage layout — all opt-in flags.
@@ -110,13 +114,16 @@ cd stargate
   `pyproject.toml`, and exposes the **`stargate`** command,
 - **macOS** → `pip install mlx-vlm`, ensures poppler, and pre-downloads the Gemma 4 E4B MLX weights,
 - **Linux** → installs the Ollama daemon, ensures `poppler-utils`, and `ollama pull gemma4:e4b`,
-- pre-fetching the model so your first run isn't a multi-GB stall.
+- pre-fetching the model so your first run isn't a multi-GB stall,
+- building the [web UI](#web-app) into `web/dist` when `npm` is available (skipped
+  otherwise — nothing else needs Node).
 
 Then point it at a folder of PDFs:
 
 ```bash
 stargate import ~/your-pdfs       # rename ~/your-pdfs into ./final/
 stargate query "your search"      # search the archive you just built
+stargate serve                    # …or work on it in a browser
 ```
 
 > [!NOTE]
@@ -180,6 +187,7 @@ A subcommand is always required — there is no implicit default. Run
 | `tag` `add\|remove\|list` | Add, remove, or list user tags on manifest rows |
 | `export` | Render the manifest as `json` / `jsonl` / `md` |
 | `browse` | Render a self-contained, filterable HTML index of the archive |
+| [`serve`](#web-app) | Run the local web app: JSON API + React UI over the archive |
 | `dedupe` `<folder>` | Find (and with `--apply`, delete) duplicate PDFs by sha1 |
 | `set-provider` `<name>` | Persist an AI backend + model choice into `.stargaterc` |
 
@@ -210,6 +218,19 @@ Shaping the output:
 --sidecars                       # write a {stem}.json metadata file per output
 --cas                            # content-addressed store: {sha[:2]}/{sha}.pdf + by-title/ symlink
 --json-out rows.json             # also dump the run's rows as a JSON array
+--events run.ndjson              # stream machine-readable run events ('-' = stdout)
+```
+
+`--events` writes one JSON object per line while the run is in flight — a `start`, a
+`row` per completed file, and a final `end` — so another program can follow the run
+instead of scraping log lines. It is what [`serve`](#web-app) uses to drive its live
+progress view, and it works just as well for a CI job or an editor plug-in:
+
+```console
+$ stargate import in/ --events - | jq -r 'select(.event=="row") | "\(.done)/\(.total) \(.source)"'
+1/3 doc_00001.pdf
+2/3 scan-448.pdf
+3/3 0000123.pdf
 ```
 
 ### query / verify / undo
@@ -225,6 +246,131 @@ when there are no matches — or with a friendly hint if nothing has been import
 re-hashes every file and reports source-missing, output-missing, SHA drift, CAS payload drift,
 and unreadable files. `undo` deletes exactly what a run produced; your originals are never
 touched.
+
+## Web app
+
+`stargate serve` puts a browser front end on the archive — a React app served by a
+small stdlib HTTP server, with no framework, no cloud service, and no account. It is
+the same local tool with a different surface: everything it shows comes from
+`manifest.csv`, the SQLite index, and `tags.csv`, and everything it changes goes
+through the same code the CLI calls.
+
+```bash
+cd web && npm install && npm run build   # once; ./install.sh does this for you
+stargate serve                            # http://127.0.0.1:8765
+```
+
+What it gives you over `browse`:
+
+- **Search and browse** — full-text search across every transcribed page, plus a
+  filterable, sortable document table with category/status/tag facets. Filters live in
+  the URL, so a filtered view is a link you can keep.
+- **Read the documents** — each record opens with its PDF inline, its sidecar metadata,
+  and an editor for its tags.
+- **Run imports** — pick a folder, set the same options the CLI takes, and watch files
+  get renamed one by one: a live progress bar, per-file rows, and the run's log
+  streamed over Server-Sent Events. Cancel behaves exactly like Ctrl-C, so a cancelled
+  run stays resumable.
+- **Verify** — run the audit and read the drift report as a table.
+
+Runs happen in a child process — the same `stargate import` you could have typed. The
+server never loads a model itself, so a hung run can be cancelled without taking the UI
+with it, and an import cannot corrupt the server's own state. Only one run goes at a
+time, since `manifest.csv` is appended by the run's main process and two concurrent
+imports would interleave their writes.
+
+```bash
+stargate serve --port 9000 -o ./renamed     # match the archive you actually built
+stargate serve --read-only                   # browse and search; refuse every write
+stargate serve --token "$(openssl rand -hex 16)"   # require a bearer token
+```
+
+> [!IMPORTANT]
+> The web app can start import runs, which read any folder you name and write renamed
+> copies. It therefore binds `127.0.0.1` by default and is built to stay reachable only
+> by you: it restricts the `Host` header (which is what defeats DNS rebinding), refuses
+> state-changing requests from another origin, and serves documents only from
+> `--output-dir` after resolving symlinks — so neither a crafted URL nor a tampered
+> manifest can read a file elsewhere.
+
+### Serving it on your LAN
+
+To reach the app from another machine, bind an address other than loopback:
+
+```bash
+stargate serve --host 0.0.0.0 \
+    --token "$(openssl rand -hex 16)" \
+    --allow-host 192.168.1.50
+```
+
+It prints the URL to open, token included — the app stashes the token and strips it
+from the address bar, so that link is all you need to hand to your laptop:
+
+```console
+Stargate web app: http://192.168.1.50:8765/?token=6f1c…
+```
+
+Nothing else changes: same-origin is judged against the request's own `Host`, so the
+app works identically at `127.0.0.1`, at a LAN IP, or behind a proxy, while a page on
+any other site is still refused.
+
+Two flags matter once you are off loopback, and `serve` warns at startup for each one
+you leave unset:
+
+| Flag | Why |
+| --- | --- |
+| `--token TOKEN` | There is otherwise **no authentication at all** — anyone who can reach the port can read the archive and start runs. Required on every `/api/` request; the app shell is exempt so the page can load. |
+| `--allow-host NAME` | Pins the `Host` headers you accept (repeatable; loopback is always allowed). Without it any `Host` is accepted, which leaves DNS rebinding open: a hostile page can point its own domain at your server's address and drive it from a visitor's browser. List the IP or hostname you actually browse to. |
+
+Add `--read-only` if the other machine only needs to search and read — it refuses every
+write, imports included. And `--allow-origin https://stargate.example.com` if a reverse
+proxy fronts the server under a different name.
+
+> [!WARNING]
+> A token in a URL is fine on a home LAN over plain HTTP, but it is *not* a substitute
+> for TLS on an untrusted network — the token and your document text both cross the wire
+> in the clear. Put it behind a reverse proxy with HTTPS, or over a VPN/Tailscale, before
+> exposing it beyond a network you control. Do not port-forward it to the internet.
+
+Running it as a service on a Linux box:
+
+```ini
+# /etc/systemd/system/stargate.service
+[Unit]
+Description=Stargate archive web app
+After=network-online.target
+
+[Service]
+User=you
+WorkingDirectory=/srv/stargate          # where manifest.csv lives
+Environment=STARGATE_TOKEN=…            # keep the token out of the process list
+ExecStart=/usr/local/bin/stargate serve --host 0.0.0.0 \
+    --allow-host stargate.lan --token ${STARGATE_TOKEN}
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+`serve` holds no state of its own, so restarting it is always safe: the archive is the
+files on disk. The one thing a restart drops is the run history in the **Runs** view —
+any import that was in flight is signalled and stopped with it, and stays resumable.
+
+### Hacking on the UI
+
+The front end is a plain Vite + React app in [`web/`](web) — React Router for routes,
+TanStack Query for fetching, one hand-written stylesheet, no component library.
+
+```bash
+stargate serve            # terminal 1: the API on :8765
+cd web && npm run dev     # terminal 2: Vite on :5173, proxying /api to it
+```
+
+Vite proxies `/api` so the dev server and the API share an origin; that keeps the
+browser from making a cross-origin request the server would refuse. `npm run build`
+writes `web/dist`, which is exactly where `serve` looks (override with `--static-dir`).
+Without a build, `serve` still answers every API route and the page tells you how to
+build the UI.
 
 ## Configuration
 
@@ -305,6 +451,29 @@ search and report commands read them, not your folders.
 **Can I share the archive index as a web page?**
 `stargate browse -o index.html` renders a single self-contained, filterable HTML file with no
 external assets. Untrusted titles/filenames are escaped, so it's safe to host or email.
+
+**What's the difference between `browse` and `serve`?**
+`browse` is a snapshot: one static HTML file you can email or drop on a static host, with no
+server behind it. [`serve`](#web-app) is the live application — it searches the index, opens
+the PDFs, edits tags, and starts import runs, so it needs the Python process running. Use
+`browse` to hand the index to someone else; use `serve` to work on the archive yourself.
+
+**Is it safe to leave `stargate serve` running?**
+On its default `127.0.0.1` binding, yes: only processes on your machine can reach it, and it
+refuses requests that don't look like they came from your own browser tab on that address.
+Because it *can* start import runs, treat any non-loopback `--host` as publishing the archive
+— add `--token` and `--allow-host`, and `--read-only` if the other machine only reads. See
+[Serving it on your LAN](#serving-it-on-your-lan).
+
+**Can I run `serve` on my server and use it from my laptop?**
+Yes — `stargate serve --host 0.0.0.0 --token … --allow-host <your-server>`, then open the URL
+it prints. Everything runs on the server, including the model, so the laptop only needs a
+browser. Keep it to a network you trust, or put HTTPS in front of it; see
+[Serving it on your LAN](#serving-it-on-your-lan).
+
+**Do I need Node.js?**
+Only to build or hack on the web UI. The CLI has no Node dependency at all, and `stargate
+serve` runs its JSON API with or without a built bundle.
 
 ## License
 

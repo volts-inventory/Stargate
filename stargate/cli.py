@@ -6,6 +6,7 @@ ingests PDFs. The source folder is a required positional argument, so a run
 always points at an explicit folder rather than a magic default directory.
 """
 import argparse
+import contextlib
 import json
 import logging
 import os
@@ -18,11 +19,13 @@ from . import (
     browse as browse_mod,
     configfile,
     dedupe as dedupe_mod,
+    events,
     exporters,
     lookup,
     manifest as manifest_mod,
     providers,
     search,
+    server as server_mod,
     stats as stats_mod,
     tags as tags_mod,
     undo,
@@ -99,6 +102,9 @@ def _add_import_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--cas", action="store_true",
                    help="store renamed copies under {sha[:2]}/{sha}.pdf with a "
                         "friendly symlink under by-title/")
+    p.add_argument("--events", default=None, metavar="PATH",
+                   help="stream machine-readable NDJSON run events to PATH "
+                        "('-' for stdout); one start, one row per file, one end")
 
 
 def _build_dispatcher(handlers: Dict[str, Callable[[argparse.Namespace], int]],
@@ -254,6 +260,59 @@ def _build_dispatcher(handlers: Dict[str, Callable[[argparse.Namespace], int]],
         tg.add_argument("--config", default=None, metavar="PATH",
                         help="INI file under [stargate] whose values become defaults")
         _apply_config_file(tg, argv or [])
+    if "serve" in handlers:
+        sv = sub.add_parser(
+            "serve", help="run the local web app (JSON API + React UI)")
+        sv.add_argument("--host", default=server_mod.DEFAULT_HOST,
+                        help="bind address (default: %(default)s); use 0.0.0.0 "
+                             "to serve the LAN, which exposes the archive and "
+                             "the ability to start runs -- pair it with --token")
+        sv.add_argument("--port", type=int, default=server_mod.DEFAULT_PORT,
+                        help="bind port (default: %(default)s); 0 picks a free one")
+        sv.add_argument("--manifest", default=Config.manifest,
+                        help="manifest the app reads and runs append to "
+                             "(default: %(default)s)")
+        sv.add_argument("--failures", default=Config.failures,
+                        help="failures CSV (default: %(default)s)")
+        sv.add_argument("-o", "--output-dir", default=Config.output_dir,
+                        help="directory holding the renamed PDFs (default: %(default)s)")
+        sv.add_argument("--index", default=Config.index, metavar="PATH",
+                        help="SQLite index path (default: derived from --manifest)")
+        sv.add_argument("--tags-file", default=None,
+                        help="path to the tags CSV (default: derived from --manifest)")
+        sv.add_argument("--static-dir", default=None, metavar="PATH",
+                        help="built React bundle to serve (default: web/dist "
+                             "next to the package)")
+        sv.add_argument("--read-only", action="store_true",
+                        help="refuse every mutating request: no imports, no tag edits")
+        sv.add_argument("--token", default="",
+                        help="require this bearer token on every API request; "
+                             "strongly recommended with a non-loopback --host")
+        sv.add_argument("--allow-host", dest="allow_hosts", action="append",
+                        default=[], metavar="NAME",
+                        help="Host header to accept besides loopback, e.g. the "
+                             "LAN IP or hostname you browse to (repeatable); "
+                             "setting it closes off DNS rebinding")
+        sv.add_argument("--allow-origin", dest="allow_origins", action="append",
+                        default=[], metavar="ORIGIN",
+                        help="extra origin allowed to make changes, e.g. "
+                             "https://stargate.example.com when a reverse "
+                             "proxy fronts this server (repeatable)")
+        sv.add_argument("--provider", default=Config.provider,
+                        help="provider preselected in the import form "
+                             "(default: %(default)s)")
+        sv.add_argument("--model", default="",
+                        help="model preselected in the import form "
+                             "(default: the provider's default)")
+        sv.add_argument("--input-dir", default="", metavar="FOLDER",
+                        help="folder preselected in the import form")
+        sv.add_argument("--log-level", default=Config.log_level,
+                        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
+                        help="console log level (default: %(default)s)")
+        sv.add_argument("--log-file", default=None, help="also write logs to this file")
+        sv.add_argument("--config", default=None, metavar="PATH",
+                        help="INI file under [stargate] whose values become defaults")
+        _apply_config_file(sv, argv or [])
     if "undo" in handlers:
         un = sub.add_parser("undo", help="delete files copied during a previous run")
         un.add_argument("-o", "--output-dir", default=Config.output_dir,
@@ -347,12 +406,35 @@ def _require_archive(manifest_path: str) -> None:
         raise SystemExit(ARCHIVE_HINT)
 
 
+@contextlib.contextmanager
+def _event_writer(args: argparse.Namespace):
+    """Yield an event hook for ``--events``, or ``None`` when it wasn't asked for.
+
+    Kept as a context manager so a file destination is closed even if the run
+    raises, and so the hook itself stays a plain callable that
+    :func:`stargate.pipeline.run` can invoke without knowing about streams.
+    """
+    path = getattr(args, "events", None)
+    if not path:
+        yield None
+        return
+    try:
+        writer = events.Writer.open(path)
+    except OSError as e:
+        raise SystemExit(f"cannot open events file {path!r}: {e}") from e
+    try:
+        yield writer.emit
+    finally:
+        writer.close()
+
+
 def _import_docs(args: argparse.Namespace) -> int:
     _require_input_dir(args.input_dir)
     _configure_logging(args.log_level, args.log_file)
     cfg = _args_to_config(args)
-    with providers.local_server(cfg):
-        rows = run(cfg)
+    with _event_writer(args) as on_event:
+        with providers.local_server(cfg):
+            rows = run(cfg, on_event=on_event)
     if rows and all(r.get("status", "").startswith("error") for r in rows):
         return 1
     return 0
@@ -366,10 +448,10 @@ def _watch(args: argparse.Namespace) -> int:
     log.info("watching %s (interval=%ss)", cfg.input_dir, args.interval)
     runs = 0
     last_rows: list = []
-    with providers.local_server(cfg):
+    with _event_writer(args) as on_event, providers.local_server(cfg):
         try:
             while True:
-                last_rows = run(cfg)
+                last_rows = run(cfg, on_event=on_event)
                 runs += 1
                 if args.once or (args.iterations and runs >= args.iterations):
                     break
@@ -593,6 +675,31 @@ def _tag(args: argparse.Namespace) -> int:
     return 0
 
 
+def _serve(args: argparse.Namespace) -> int:
+    _configure_logging(args.log_level, args.log_file)
+    static_dir = args.static_dir
+    if static_dir is None:
+        static_dir = server_mod.default_static_dir()
+    cfg = server_mod.ServerConfig(
+        host=args.host,
+        port=args.port,
+        manifest=args.manifest,
+        failures=args.failures,
+        output_dir=args.output_dir,
+        index=args.index,
+        tags_file=args.tags_file or "",
+        static_dir=static_dir,
+        read_only=args.read_only,
+        token=args.token,
+        allow_hosts=list(args.allow_hosts or []),
+        allow_origins=list(args.allow_origins or []),
+        provider=args.provider,
+        model=args.model,
+        input_dir=args.input_dir,
+    )
+    return server_mod.serve(cfg)
+
+
 def _query(args: argparse.Namespace) -> int:
     db_path = args.index or search.default_db_path(args.manifest)
     if not os.path.exists(db_path):
@@ -617,6 +724,7 @@ HANDLERS: Dict[str, Callable[[argparse.Namespace], int]] = {
     "dedupe": _dedupe,
     "info": _info,
     "browse": _browse,
+    "serve": _serve,
     "set-provider": _set_provider,
 }
 
