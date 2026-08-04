@@ -329,3 +329,27 @@ button.tiny { padding: 0.1rem 0.4rem; font-size: 0.78rem; }
   .sidebar-foot { display: none; }
   .main { padding: 1.25rem 1rem 3rem; }
 }
+
+/* --- home-screen shortcut ------------------------------------------------ */
+
+/* Launched from the iOS home screen the page runs full-bleed under the status
+ * bar and the home indicator (viewport-fit=cover in index.html), so the shell
+ * keeps clear of both. The insets are zero in an ordinary tab, which is why
+ * this is unconditional rather than behind a display-mode query. */
+.sidebar {
+  padding-top: max(1.25rem, env(safe-area-inset-top));
+  padding-left: max(0.9rem, env(safe-area-inset-left));
+}
+
+.main {
+  padding-bottom: calc(4rem + env(safe-area-inset-bottom));
+  padding-right: max(2rem, env(safe-area-inset-right));
+}
+
+@media (max-width: 800px) {
+  .main {
+    padding-bottom: calc(3rem + env(safe-area-inset-bottom));
+    padding-right: max(1rem, env(safe-area-inset-right));
+    padding-left: max(1rem, env(safe-area-inset-left));
+  }
+}

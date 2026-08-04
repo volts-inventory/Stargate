@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="color-scheme" content="light dark" />
+<title>Stargate — sign in</title>
+<link rel="icon" type="image/svg+xml" href="/icon.svg" />
+<link rel="apple-touch-icon" sizes="180x180" href="/icon-180.png" />
+<meta name="theme-color" content="#58839b" />
+<style>
+  /* Standalone: the app bundle is not loaded until sign-in succeeds, so this
+     page carries its own copy of the palette from web/src/styles.css. */
+  :root {
+    --accent:#58839b; --accent-strong:#3f6a82; --bg:#f7f7f8; --panel:#fff;
+    --border:#e3e3e7; --text:#16181d; --muted:#6b7280; --err:#b3261e;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --accent:#7ba7c0; --accent-strong:#9dc3d8; --bg:#111317; --panel:#191c22;
+      --border:#2b303a; --text:#e8eaed; --muted:#9aa3af; --err:#f0928c;
+    }
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; min-height:100vh; display:grid; place-items:center; padding:2rem 1.25rem;
+         background:var(--bg); color:var(--text);
+         font:16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  form { width:min(23rem,100%); background:var(--panel); border:1px solid var(--border);
+         border-radius:10px; padding:1.6rem 1.5rem;
+         box-shadow:0 1px 2px rgba(16,18,24,.06), 0 4px 12px rgba(16,18,24,.04); }
+  .logo { font-weight:600; letter-spacing:.18em; color:var(--accent); font-size:.75rem; }
+  h1 { margin:.4rem 0 .3rem; font-size:1.3rem; letter-spacing:-.02em; }
+  .sub { margin:0 0 1.4rem; color:var(--muted); font-size:.875rem; }
+  label { display:block; font-size:.8rem; color:var(--muted); margin-bottom:.3rem; }
+  input { width:100%; font:inherit; padding:.55rem .7rem; margin-bottom:1rem;
+          border:1px solid var(--border); border-radius:8px; background:var(--bg); color:var(--text); }
+  input:focus { outline:2px solid var(--accent); outline-offset:-1px; }
+  button { width:100%; font:inherit; font-weight:600; padding:.6rem 1rem; border-radius:8px;
+           border:1px solid var(--accent); background:var(--accent); color:#fff; cursor:pointer; }
+  button:hover:not(:disabled) { background:var(--accent-strong); border-color:var(--accent-strong); }
+  button:disabled { opacity:.6; cursor:default; }
+  .err { color:var(--err); font-size:.85rem; margin:0 0 1rem; min-height:1.2em; }
+  .foot { margin:1.2rem 0 0; color:var(--muted); font-size:.78rem; }
+  .foot strong { color:var(--accent-strong); font-weight:600; }
+</style>
+</head>
+<body>
+<form id="form" autocomplete="on">
+  <div class="logo">STARGATE</div>
+  <h1>Archive</h1>
+  <p class="sub">Sign in to browse and search the archive.</p>
+
+  <p class="err" id="err"></p>
+
+  <label for="u">Username</label>
+  <input id="u" name="username" autocomplete="username" autofocus required>
+
+  <label for="p">Password</label>
+  <input id="p" name="password" type="password" autocomplete="current-password" required>
+
+  <button id="go" type="submit">Sign in</button>
+
+  <p class="foot">
+    First time? It's <strong>admin</strong> / <strong>changeme</strong>, and you'll
+    be made to change it before anything else opens.
+  </p>
+</form>
+
+<script>
+const form = document.getElementById("form"), err = document.getElementById("err"), go = document.getElementById("go");
+form.onsubmit = async (event) => {
+  event.preventDefault();
+  err.textContent = ""; go.disabled = true; go.textContent = "Checking…";
+  try {
+    const response = await fetch("/api/login", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: document.getElementById("u").value,
+                             password: document.getElementById("p").value }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || ("HTTP " + response.status));
+    location.href = "/";
+  } catch (e) {
+    err.textContent = e.message; go.disabled = false; go.textContent = "Sign in";
+    document.getElementById("p").value = ""; document.getElementById("p").focus();
+  }
+};
+</script>
+</body>
+</html>

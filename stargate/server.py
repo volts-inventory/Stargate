@@ -45,6 +45,7 @@ from typing import Any, Dict, List, Optional
 
 from . import (
     __version__,
+    auth as auth_mod,
     events as events_mod,
     lookup,
     runs as runs_mod,
@@ -66,6 +67,18 @@ LOOPBACK = {"127.0.0.1", "::1", "localhost"}
 # Only these live under output_dir and only these are ever served: the renamed
 # PDFs and the optional JSON sidecars written beside them.
 SERVABLE_SUFFIXES = {".pdf": "application/pdf", ".json": "application/json"}
+
+# The sign-in endpoints. They live under /api/ so the Vite dev server proxies
+# them, but they are routed ahead of the token check -- see _route_auth.
+AUTH_ROUTES = {"/api/login", "/api/logout", "/api/password"}
+
+# Served without a session: the sign-in pages themselves, and the icons and
+# manifest a browser fetches to render them or to add a home-screen shortcut.
+# All of it is fixed branding that reveals nothing about the archive.
+PUBLIC_FILES = {
+    "login.html", "change-password.html", "manifest.webmanifest",
+    "favicon.ico", "icon.svg", "icon-180.png", "icon-192.png", "icon-512.png",
+}
 
 MAX_BODY_BYTES = 256 * 1024
 MAX_PAGE_SIZE = 500
@@ -232,6 +245,9 @@ class Api:
         return {
             "version": __version__,
             "read_only": cfg.read_only,
+            # So the UI knows whether to offer a sign-out. The API is already
+            # gated by the time this is answered.
+            "auth": auth_mod.enabled(),
             "paths": {
                 "manifest": os.path.abspath(cfg.manifest),
                 "failures": os.path.abspath(cfg.failures),
@@ -624,25 +640,115 @@ class Handler(BaseHTTPRequestHandler):
         raise ApiError(HTTPStatus.FORBIDDEN, f"cross-origin request from {origin}")
 
     def _check_token(self, params: Dict[str, List[str]]) -> None:
-        """Require the bearer token on API routes.
+        """Require a signed-in session, or the token a script would send.
 
-        The static bundle is deliberately exempt: a browser cannot attach a
-        header to the ``<script>`` and ``<link>`` requests it makes for the app
-        shell, so gating those would leave a tokenised server unable to serve
-        its own UI. The shell carries no archive data -- every byte of that
-        comes from ``/api/``, which is checked.
+        The token path is unchanged and still satisfies this: it was always the
+        way a script authenticated, and a browser login is no reason to break
+        curl. What it is no longer is the way a PERSON gets in -- see auth.py.
+
+        The static bundle is exempt here and gated in ``_gate_static`` instead,
+        which serves the sign-in page rather than refusing: a browser cannot put
+        a header on the ``<script>`` tags of the app shell, and refusing them
+        would leave a protected server unable to render its own login form.
         """
         expected = self.api.cfg.token
-        if not expected:
+        if expected:
+            header = (self.headers.get("Authorization") or "").strip()
+            supplied = header[7:].strip() if header.lower().startswith("bearer ") else ""
+            if not supplied:
+                # Kept for scripts that predate the cookie. A browser no longer
+                # needs it: EventSource carries the session cookie by itself,
+                # which is the whole reason the token had to travel in the query
+                # string before.
+                supplied = _str_param(params, "token")
+            if _constant_time_eq(supplied, expected):
+                return
+        if not auth_mod.enabled():
+            if expected:
+                raise ApiError(HTTPStatus.UNAUTHORIZED, "missing or invalid token")
             return
+        if auth_mod.valid_session(
+                auth_mod.session_from_cookies(self.headers.get("Cookie"))):
+            return
+        raise ApiError(HTTPStatus.UNAUTHORIZED, "sign in")
+
+    # -- sign-in -----------------------------------------------------------
+
+    def _token_ok(self) -> bool:
+        """Whether this request carries the configured bearer token."""
+        expected = self.api.cfg.token
+        if not expected:
+            return False
         header = (self.headers.get("Authorization") or "").strip()
         supplied = header[7:].strip() if header.lower().startswith("bearer ") else ""
-        if not supplied:
-            # EventSource cannot set headers, so the SSE route needs the token
-            # in the query string. Accept it everywhere for consistency.
-            supplied = _str_param(params, "token")
-        if not _constant_time_eq(supplied, expected):
-            raise ApiError(HTTPStatus.UNAUTHORIZED, "missing or invalid token")
+        return bool(supplied) and _constant_time_eq(supplied, expected)
+
+    def _signed_in(self) -> bool:
+        """Whether this request may see the app, by either credential."""
+        if not auth_mod.enabled():
+            return True
+        return self._token_ok() or auth_mod.valid_session(
+            auth_mod.session_from_cookies(self.headers.get("Cookie")))
+
+    def _client_addr(self) -> str:
+        return self.client_address[0] if self.client_address else "?"
+
+    def _json_with_session(self, payload: Any) -> None:
+        body = json.dumps(payload).encode("utf-8")
+        self._send(HTTPStatus.OK, body, "application/json; charset=utf-8", {
+            "Cache-Control": "no-store",
+            "Set-Cookie": auth_mod.cookie_header(auth_mod.issue_session()),
+        })
+
+    def _login(self, body: Dict[str, Any]) -> None:
+        client = self._client_addr()
+        wait = auth_mod.throttled(client)
+        if wait:
+            # The same answer whatever the credentials were, so a blocked client
+            # cannot use this to test a password.
+            raise ApiError(HTTPStatus.TOO_MANY_REQUESTS,
+                           f"too many attempts -- wait {wait}s")
+        user = str(body.get("username", "")).strip()
+        password = str(body.get("password", ""))
+        if user != auth_mod.username() or not auth_mod.check_password(password):
+            auth_mod.note_failure(client)
+            # One message for both halves: naming which was wrong tells an
+            # attacker which one to keep working on.
+            raise ApiError(HTTPStatus.UNAUTHORIZED, "Wrong username or password.")
+        auth_mod.clear_failures(client)
+        self._json_with_session({"must_change": auth_mod.must_change()})
+
+    def _change_password(self, body: Dict[str, Any]) -> None:
+        if not auth_mod.check_password(str(body.get("current", ""))):
+            auth_mod.note_failure(self._client_addr())
+            raise ApiError(HTTPStatus.UNAUTHORIZED, "Current password is wrong.")
+        ok, problem = auth_mod.set_password(str(body.get("new", "")))
+        if not ok:
+            raise ApiError(HTTPStatus.BAD_REQUEST, problem)
+        # The change bumped the token version, so this request's own cookie is
+        # already stale. Hand back a fresh one rather than bouncing to login.
+        self._json_with_session({"ok": True})
+
+    def _route_auth(self, method: str, path: str) -> None:
+        """Serve the three sign-in endpoints, which sit outside the token gate."""
+        if method != "POST":
+            raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED,
+                           f"{method} not allowed here")
+        if not auth_mod.enabled():
+            raise ApiError(HTTPStatus.NOT_FOUND,
+                           "this server is not password protected")
+        if path == "/api/logout":
+            return self._send(HTTPStatus.OK, b'{"ok":true}',
+                              "application/json; charset=utf-8", {
+                                  "Cache-Control": "no-store",
+                                  "Set-Cookie": auth_mod.cookie_header("", max_age=0),
+                              })
+        body = self._read_body()
+        if path == "/api/login":
+            return self._login(body)
+        # Changing the password is the one thing a must-change session may do,
+        # and it proves itself with the current password rather than the cookie.
+        return self._change_password(body)
 
     # -- dispatch --
 
@@ -670,7 +776,11 @@ class Handler(BaseHTTPRequestHandler):
             self._check_host()
             if method in {"POST", "DELETE"}:
                 self._check_origin()
-            if path.startswith("/api/"):
+            if path in AUTH_ROUTES:
+                # Ahead of _check_token: signing in is how a session is
+                # obtained, so it cannot itself require one.
+                self._route_auth(method, path)
+            elif path.startswith("/api/"):
                 self._check_token(params)
                 self._route_api(method, path, params)
             elif method == "GET":
@@ -788,12 +898,32 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- static --
 
+    def _gate_static(self, rel: str) -> str:
+        """Swap the requested file for a sign-in page when one is owed.
+
+        The bundle is gated here rather than in ``_check_token`` because a
+        browser cannot put an Authorization header on the ``<script>`` tags of
+        the app shell. Refusing them outright would leave a protected server
+        unable to render its own login form, so an unauthenticated GET is
+        answered with the form instead of a 401.
+        """
+        if not auth_mod.enabled() or rel in PUBLIC_FILES:
+            return rel
+        if not self._signed_in():
+            return "login.html"
+        # The forced change belongs to whoever signed in with the seeded
+        # password. A caller holding the token never typed it and could not
+        # complete the form, which asks for the current password.
+        if auth_mod.must_change() and not self._token_ok():
+            return "change-password.html"
+        return rel
+
     def _serve_static(self, path: str) -> None:
         root = self.api.cfg.static_dir
         if not root or not os.path.isdir(root):
             return self._send(HTTPStatus.OK, _no_bundle_page(root),
                               "text/html; charset=utf-8")
-        rel = path.lstrip("/") or "index.html"
+        rel = self._gate_static(path.lstrip("/") or "index.html")
         full = os.path.realpath(os.path.join(os.path.realpath(root), rel))
         real_root = os.path.realpath(root)
         if full != real_root and not full.startswith(real_root + os.sep):
@@ -879,6 +1009,12 @@ def make_server(cfg: ServerConfig,
 
 def serve(cfg: ServerConfig) -> int:
     """Run the server until interrupted. Returns a process exit code."""
+    # The account file belongs with the archive it guards, so it moves with the
+    # manifest and a container only has to persist the one directory.
+    auth_mod.set_state_dir(os.path.dirname(os.path.abspath(cfg.manifest)))
+    auth_mod.set_enabled(cfg.exposed())
+    if auth_mod.enabled():
+        auth_mod.ensure_seeded()
     httpd = make_server(cfg)
     if cfg.exposed():
         _warn_about_exposure(cfg)
@@ -907,11 +1043,21 @@ def _warn_about_exposure(cfg: ServerConfig) -> None:
         "reach it can read your archive%s.", cfg.host,
         "" if cfg.read_only else " and start import runs that read and write files",
     )
-    if not cfg.token:
+    if auth_mod.enabled():
+        if auth_mod.must_change():
+            log.warning(
+                "sign-in is on and still using the default password. Sign in "
+                "as %s / %s and you will be made to change it before anything "
+                "else opens.", auth_mod.username(), auth_mod.SEED_PASSWORD,
+            )
+        else:
+            log.info("sign-in is on: open the URL below and sign in as %s.",
+                     auth_mod.username())
+    elif not cfg.token:
         log.warning(
-            "no --token is set, so there is no authentication at all. Pass "
-            "--token to require one (the printed URL carries it), and/or "
-            "--read-only to refuse every write.",
+            "STARGATE_AUTH turned the login off and no --token is set, so "
+            "there is no authentication at all. Unset STARGATE_AUTH to get the "
+            "login back, and/or pass --read-only to refuse every write.",
         )
     if cfg.allowed_host_names() is None:
         log.warning(
