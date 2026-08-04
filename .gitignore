@@ -1,0 +1,21 @@
+# Python build artifacts (an editable `pip install -e .` creates these)
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.venv/
+venv/
+
+# Web UI: sources are tracked, the bundle and its dependencies are not
+web/node_modules/
+web/dist/
+
+# Archive state produced by a run in the checkout
+manifest.csv
+manifest.index.sqlite3
+failures.csv
+tags.csv
+final/
+.stargaterc

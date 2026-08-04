@@ -6,11 +6,12 @@ import logging
 import multiprocessing
 import os
 from collections import Counter
-from typing import Any, Dict, List, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import (
     cas as cas_mod,
     cost,
+    events as events_mod,
     extract,
     fields,
     manifest,
@@ -274,8 +275,33 @@ def _summarize(rows: List[Row]) -> Dict[str, int]:
     return dict(buckets)
 
 
-def run(cfg: Config) -> List[Row]:
-    """Entry point used by the CLI and by tests."""
+EventHook = Callable[[Dict[str, Any]], None]
+
+
+def _notify(on_event: Optional[EventHook], event: Dict[str, Any]) -> None:
+    """Deliver ``event`` to ``on_event``, never letting a listener kill the run.
+
+    The hook is caller-supplied (a file writer, an HTTP fan-out, a test spy).
+    A broken listener is a reporting problem, not a reason to abandon files
+    that have already been renamed, so failures are logged and swallowed.
+    """
+    if on_event is None:
+        return
+    try:
+        on_event(event)
+    except Exception:  # noqa: BLE001 - reporting must never fail the run
+        log.exception("run event listener raised; continuing")
+
+
+def run(cfg: Config, on_event: Optional[EventHook] = None) -> List[Row]:
+    """Entry point used by the CLI and by tests.
+
+    ``on_event`` receives one dict per run milestone (see :mod:`stargate.events`):
+    a ``start``, one ``row`` per completed file, and a final ``end``. It is how
+    a supervising process -- the web UI, a CI wrapper -- follows a run live
+    without parsing log lines. Passing ``None`` (the default) keeps the
+    historical behaviour exactly.
+    """
     if not cfg.dry_run:
         os.makedirs(cfg.output_dir, exist_ok=True)
     tasks = _select_inputs(cfg)
@@ -286,9 +312,14 @@ def run(cfg: Config) -> List[Row]:
         if cfg.json_out:
             with open(cfg.json_out, "w", encoding="utf-8") as f:
                 json.dump([], f)
+        # Still bracket the empty run with start/end so a listener can always
+        # wait for `end` instead of guessing whether the stream stalled.
+        _notify(on_event, events_mod.start(0, **_run_meta(cfg, 0)))
+        _notify(on_event, events_mod.end({}, 0))
         return []
     workers = _worker_count(cfg)
     log.info("processing %d file(s) on %d worker(s)", len(tasks), workers)
+    _notify(on_event, events_mod.start(len(tasks), **_run_meta(cfg, workers)))
     # Pre-flight the provider in the parent so a broken provider/model raises a
     # clear error immediately. If left to the pool initializer, a raising
     # _init_worker makes the Pool silently respawn dying workers and
@@ -307,6 +338,7 @@ def run(cfg: Config) -> List[Row]:
                 log.info("%s -> %s [%s]", row["source"], row["renamed"] or "-", row["status"])
                 if reporter is not None:
                     reporter.tick(row["status"])
+                _notify(on_event, events_mod.row(len(rows), len(tasks), row))
                 if cfg.dry_run:
                     continue
                 if row["status"].startswith("error"):
@@ -325,8 +357,8 @@ def run(cfg: Config) -> List[Row]:
         _rewrite_failures(cfg, succeeded)
     if reporter is not None:
         reporter.close()
+    buckets = _summarize(rows)
     if cfg.summary:
-        buckets = _summarize(rows)
         log.info(
             "summary: %d ok, %d failed, %d dry-run (total %d)",
             buckets.get("ok", 0),
@@ -336,10 +368,27 @@ def run(cfg: Config) -> List[Row]:
         )
         if buckets.get("ok"):
             log.info(cost.render_line(cost.estimate(rows, cfg.model)))
+    _notify(on_event, events_mod.end(buckets, len(rows)))
     if cfg.json_out:
         with open(cfg.json_out, "w", encoding="utf-8") as f:
             json.dump([_public_row(r) for r in rows], f, indent=2)
     return rows
+
+
+def _run_meta(cfg: Config, workers: int) -> Dict[str, Any]:
+    """Describe the run's shape for the ``start`` event.
+
+    Only settings a viewer needs to interpret the results are included; the
+    prompt template and other bulky fields are left out.
+    """
+    return {
+        "workers": workers,
+        "input_dir": cfg.input_dir,
+        "output_dir": cfg.output_dir,
+        "provider": cfg.provider,
+        "model": cfg.model,
+        "dry_run": cfg.dry_run,
+    }
 
 
 def _public_row(row: Row) -> Dict[str, str]:

@@ -12,7 +12,7 @@ def test_watch_subcommand_is_registered():
 
 def test_watch_runs_once(monkeypatch, tmp_path):
     calls = []
-    monkeypatch.setattr(cli, "run", lambda cfg: calls.append(cfg))
+    monkeypatch.setattr(cli, "run", lambda cfg, **kw: calls.append(cfg))
     args = cli._build_dispatcher(cli.HANDLERS, []).parse_args([
         "watch", "--once",
         str(tmp_path),
@@ -27,7 +27,7 @@ def test_watch_runs_once(monkeypatch, tmp_path):
 
 def test_watch_honours_iterations(monkeypatch, tmp_path):
     calls = []
-    monkeypatch.setattr(cli, "run", lambda cfg: calls.append(cfg))
+    monkeypatch.setattr(cli, "run", lambda cfg, **kw: calls.append(cfg))
     monkeypatch.setattr(cli.time, "sleep", lambda _s: None)
     args = cli._build_dispatcher(cli.HANDLERS, []).parse_args([
         "watch",
