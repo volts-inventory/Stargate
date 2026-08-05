@@ -64,6 +64,9 @@ export default function Import() {
     (r) => !['done', 'failed', 'cancelled'].includes(r.status),
   )
   const readOnly = config.data?.read_only
+  // Narrower than read-only: this box has no model to run, but the rest of
+  // the app -- tagging included -- is untouched.
+  const noImports = config.data?.imports_enabled === false
 
   if (startedId) {
     return <StartedRun runId={startedId} onDismiss={() => setStartedId(null)} readOnly={readOnly} />
@@ -89,6 +92,15 @@ export default function Import() {
       {readOnly ? (
         <div className="alert warn">
           This server was started with <code>--read-only</code>, so it will not start runs.
+        </div>
+      ) : null}
+
+      {!readOnly && noImports ? (
+        <div className="alert warn">
+          Imports are off on this server (<code>--no-imports</code>): it has no model to
+          run them with. Import on a machine that does, then bring the archive over from
+          the <a href="/backup">Backup</a> page. Everything else here — search, reading,
+          tagging — works normally.
         </div>
       ) : null}
 
@@ -277,7 +289,7 @@ export default function Import() {
           <button
             type="submit"
             className="primary"
-            disabled={!inputDir || start.isPending || Boolean(active) || readOnly}
+            disabled={!inputDir || start.isPending || Boolean(active) || readOnly || noImports}
           >
             {start.isPending ? 'Starting…' : 'Start import'}
           </button>
