@@ -37,6 +37,8 @@ import mimetypes
 import os
 import posixpath
 import socket
+import tempfile
+import time
 import urllib.parse
 from dataclasses import dataclass, field
 from http import HTTPStatus
@@ -46,6 +48,7 @@ from typing import Any, Dict, List, Optional
 from . import (
     __version__,
     auth as auth_mod,
+    backup as backup_mod,
     events as events_mod,
     lookup,
     runs as runs_mod,
@@ -107,6 +110,16 @@ class ServerConfig:
     tags_file: str = ""
     static_dir: str = ""
     read_only: bool = False
+    # Restoring is a write, but it is not the same KIND of write as adding a
+    # tag, so it does not travel with `read_only`. A server whose archive is
+    # authored on another machine wants exactly this pair: refuse every edit,
+    # because a local edit would be destroyed by the next restore anyway, while
+    # still accepting a whole new archive from the machine that does the
+    # authoring. Exempting restore from --read-only instead would make the
+    # read-only badge in the UI a lie and let anyone signed in replace the
+    # archive; requiring write mode for it would make the arrangement
+    # impossible. So: off by default, and independent.
+    allow_restore: bool = False
     token: str = ""
     # Host header values to accept in addition to loopback. Empty means "accept
     # any", which is the only workable default for a non-loopback bind: the
@@ -245,6 +258,10 @@ class Api:
         return {
             "version": __version__,
             "read_only": cfg.read_only,
+            # Separate from read_only on purpose -- see ServerConfig. The UI
+            # needs both to decide what to offer: a read-only server that
+            # accepts restores shows the upload and hides the tag editors.
+            "allow_restore": cfg.allow_restore,
             # So the UI knows whether to offer a sign-out. The API is already
             # gated by the time this is answered.
             "auth": auth_mod.enabled(),
@@ -443,6 +460,43 @@ class Api:
     def _require_writable(self) -> None:
         if self.cfg.read_only:
             raise ApiError(HTTPStatus.FORBIDDEN, "server is running in read-only mode")
+
+    def _require_restorable(self) -> None:
+        if not self.cfg.allow_restore:
+            raise ApiError(
+                HTTPStatus.FORBIDDEN,
+                "restoring is off; start the server with --allow-restore to accept "
+                "a backup")
+
+    # -- backup / restore --
+
+    def backup_layout(self) -> "backup_mod.Layout":
+        return backup_mod.Layout.from_config(self.cfg)
+
+    def backup_meta(self, with_auth: bool = False) -> Dict[str, Any]:
+        """The header the download would carry, without building the download.
+
+        The UI asks for this before offering the button, so it can say how many
+        documents are about to leave rather than presenting an unlabelled file.
+        """
+        layout = self.backup_layout()
+        if not layout.manifest or not os.path.isfile(layout.manifest):
+            raise ApiError(HTTPStatus.NOT_FOUND, "no archive here to back up")
+        return backup_mod.meta_for(layout, with_auth=with_auth)
+
+    def restore(self, src: str, *, with_auth: bool = False) -> Dict[str, Any]:
+        """Replace this host's archive with the backup spooled at ``src``."""
+        self._require_restorable()
+        try:
+            meta = backup_mod.restore(self.backup_layout(), src, with_auth=with_auth)
+        except backup_mod.BackupError as exc:
+            raise ApiError(HTTPStatus.BAD_REQUEST, str(exc)) from None
+        # Nothing to invalidate afterwards: `search.query` opens the index file
+        # per call and closes it again, so the next search reads whatever the
+        # swap put there. That is worth knowing before anyone adds a cached
+        # connection here -- it would survive a restore and answer from an
+        # index that no longer exists on disk.
+        return {"restored": True, "backup": meta}
 
     def _resolve_sha(self, token: str) -> str:
         rows = lookup.load_rows(self.cfg.manifest)
@@ -827,8 +881,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self._stream_events(parts[1])
             if len(parts) >= 2 and parts[0] == "files":
                 return self._serve_document("/".join(parts[1:]))
+            if parts == ["backup"]:
+                return self._stream_backup(params)
+            if parts == ["backup", "meta"]:
+                return self._json(api.backup_meta(_bool_param(params, "auth")))
 
         if method == "POST":
+            if parts == ["restore"]:
+                return self._receive_restore(params)
             if parts == ["runs"]:
                 return self._json(api.start_run(self._read_body()),
                                   HTTPStatus.ACCEPTED)
@@ -842,6 +902,82 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(api.remove_tag(parts[1], parts[3]))
 
         raise ApiError(HTTPStatus.NOT_FOUND, f"no route for {method} {path}")
+
+    # -- backup / restore --
+
+    def _stream_backup(self, params: Dict[str, List[str]]) -> None:
+        """Send the archive as a chunked .tar.gz.
+
+        Chunked rather than `_send`, which sets Content-Length from a body it
+        already holds: an archive of a few thousand PDFs is gigabytes, and
+        buffering one to announce its length would cost the box more memory
+        than the box has. The size is genuinely unknown until the last byte is
+        gzipped, so chunked transfer-encoding is not a shortcut here, it is the
+        only honest answer.
+        """
+        with_auth = _bool_param(params, "auth")
+        meta = self.api.backup_meta(with_auth)  # 404s before any bytes go out
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(meta["created_at"]))
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "application/gzip")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Disposition",
+                         f'attachment; filename="stargate-backup-{stamp}.tar.gz"')
+        self.end_headers()
+        if self.command == "HEAD":
+            return
+        try:
+            for block in backup_mod.stream_pieces(self.api.backup_layout(),
+                                                  with_auth=with_auth):
+                self.wfile.write(b"%X\r\n" % len(block) + block + b"\r\n")
+            self.wfile.write(b"0\r\n\r\n")
+        except (BrokenPipeError, ConnectionResetError):
+            # The browser cancelled the download. Nothing to clean up -- the
+            # archive was only ever read.
+            log.info("backup download cancelled by the client")
+        except backup_mod.BackupError as exc:
+            # The headers are already out, so there is no status left to send.
+            # Ending the body without the terminating chunk is what tells the
+            # client the file is incomplete, which is the truth.
+            log.error("backup failed mid-stream: %s", exc)
+
+    def _receive_restore(self, params: Dict[str, List[str]]) -> None:
+        """Spool an uploaded backup to disk, then hand it to the Api.
+
+        The body is the one request this server takes that cannot be read into
+        memory, so it does not go through `_read_body`. It is written straight
+        to a temp file beside the archive -- same filesystem, so the swap that
+        follows is a rename rather than a copy -- and only then parsed.
+        """
+        self.api._require_restorable()
+        length = self.headers.get("Content-Length")
+        if not length:
+            raise ApiError(HTTPStatus.LENGTH_REQUIRED,
+                           "restore needs a Content-Length")
+        try:
+            size = int(length)
+        except ValueError:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "bad Content-Length") from None
+        if size <= 0:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "empty upload")
+
+        root = os.path.dirname(os.path.abspath(self.api.cfg.manifest)) or "."
+        os.makedirs(root, exist_ok=True)
+        fd, spooled = tempfile.mkstemp(prefix=".stargate-upload-", dir=root)
+        os.close(fd)
+        try:
+            landed = backup_mod.spool(self.rfile, spooled, limit=size)
+            if landed != size:
+                raise ApiError(HTTPStatus.BAD_REQUEST,
+                               f"upload cut short: {landed} of {size} bytes")
+            self._json(self.api.restore(spooled, with_auth=_bool_param(params, "auth")))
+        finally:
+            try:
+                os.remove(spooled)
+            except OSError:
+                pass
 
     # -- documents --
 
