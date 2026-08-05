@@ -71,7 +71,16 @@ def audit(manifest_path: str, input_dir: str, output_dir: str) -> Dict[str, obje
         out_path = os.path.join(output_dir, renamed) if renamed else ""
         entry: Entry = {"source": source, "renamed": renamed, "sha1": recorded}
         bad = False
-        if not src_path or not os.path.isfile(src_path):
+        if not input_dir:
+            # Outputs-only. There is no source folder to check against, which is
+            # the normal and permanent state of an archive restored from a
+            # backup: sources never travel, because `import` only ever read
+            # them. Reporting every row as source-missing would be true and
+            # useless. Everything below -- output present, sha1 matching, CAS
+            # payload intact -- still runs, and that is exactly what proves a
+            # restored clone is the archive it says it is.
+            pass
+        elif not src_path or not os.path.isfile(src_path):
             source_missing.append(entry)
             bad = True
         elif not _within(src_path, in_root):

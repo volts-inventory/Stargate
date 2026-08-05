@@ -10,6 +10,7 @@ const LINKS = [
   { to: '/import', label: 'Import' },
   { to: '/runs', label: 'Runs' },
   { to: '/verify', label: 'Verify' },
+  { to: '/backup', label: 'Backup' },
 ]
 
 export default function Layout() {
