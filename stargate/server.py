@@ -120,6 +120,12 @@ class ServerConfig:
     # archive; requiring write mode for it would make the arrangement
     # impossible. So: off by default, and independent.
     allow_restore: bool = False
+    # Imports alone, without the rest of read-only. A box that cannot run the
+    # model -- no GPU, or no model server reachable from it -- should not offer
+    # to start a run it will only fail, but there is nothing wrong with tagging
+    # a document on it. `read_only` is the bigger hammer and refuses both; this
+    # refuses only the half that needs a model.
+    imports_enabled: bool = True
     token: str = ""
     # Host header values to accept in addition to loopback. Empty means "accept
     # any", which is the only workable default for a non-loopback bind: the
@@ -262,6 +268,9 @@ class Api:
             # needs both to decide what to offer: a read-only server that
             # accepts restores shows the upload and hides the tag editors.
             "allow_restore": cfg.allow_restore,
+            # Separate from read_only, and narrower: "this box cannot run the
+            # model" rather than "this box accepts no changes".
+            "imports_enabled": cfg.imports_enabled,
             # So the UI knows whether to offer a sign-out. The API is already
             # gated by the time this is answered.
             "auth": auth_mod.enabled(),
@@ -461,6 +470,14 @@ class Api:
         if self.cfg.read_only:
             raise ApiError(HTTPStatus.FORBIDDEN, "server is running in read-only mode")
 
+    def _require_imports(self) -> None:
+        if not self.cfg.imports_enabled:
+            raise ApiError(
+                HTTPStatus.FORBIDDEN,
+                "imports are turned off on this server; it has no model to run "
+                "them with. Import on a machine that does and move the archive "
+                "over with `stargate backup` / `stargate restore`.")
+
     def _require_restorable(self) -> None:
         if not self.cfg.allow_restore:
             raise ApiError(
@@ -522,6 +539,10 @@ class Api:
 
     def start_run(self, body: Dict[str, Any]) -> Dict[str, Any]:
         self._require_writable()
+        # Checked after read_only so the stricter, more informative refusal
+        # wins when both are set. `cancel_run` is deliberately NOT gated: a run
+        # that is somehow in flight should always be stoppable.
+        self._require_imports()
         input_dir = str(body.get("input_dir") or "").strip()
         if not input_dir:
             raise ApiError(HTTPStatus.BAD_REQUEST, "input_dir is required")

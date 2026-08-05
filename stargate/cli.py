@@ -290,6 +290,12 @@ def _build_dispatcher(handlers: Dict[str, Callable[[argparse.Namespace], int]],
                              "next to the package)")
         sv.add_argument("--read-only", action="store_true",
                         help="refuse every mutating request: no imports, no tag edits")
+        sv.add_argument("--no-imports", dest="imports_enabled",
+                        action="store_false",
+                        help="refuse to start import runs, but allow everything "
+                             "else -- tags included. For a box with no model "
+                             "behind it: --read-only would also freeze tagging, "
+                             "which nothing about a missing GPU requires")
         sv.add_argument("--allow-restore", action="store_true",
                         help="accept a whole archive uploaded to /api/restore, "
                              "REPLACING this one. Independent of --read-only, and "
@@ -761,6 +767,7 @@ def _serve(args: argparse.Namespace) -> int:
         static_dir=static_dir,
         read_only=args.read_only,
         allow_restore=args.allow_restore,
+        imports_enabled=args.imports_enabled,
         token=args.token,
         allow_hosts=list(args.allow_hosts or []),
         allow_origins=list(args.allow_origins or []),

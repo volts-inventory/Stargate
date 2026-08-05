@@ -357,3 +357,33 @@ def test_spool_writes_exactly_the_promised_length(tmp_path):
     dest = tmp_path / "spooled"
     assert backup.spool(src, str(dest), limit=5000) == 5000
     assert dest.stat().st_size == 5000
+
+
+# --- imports off, everything else on ----------------------------------------
+
+def test_no_imports_refuses_runs_but_not_tags(archive):
+    """The narrow switch: no model here, but the archive is still yours to edit.
+
+    --read-only would also freeze tagging, and nothing about a missing GPU
+    requires that. This is the flag for a box that serves an archive it cannot
+    add to.
+    """
+    api = _api(archive, imports_enabled=False)
+    assert api.config()["imports_enabled"] is False
+
+    with pytest.raises(server.ApiError) as caught:
+        api.start_run({"input_dir": str(archive)})
+    assert caught.value.status == HTTPStatus.FORBIDDEN
+    assert "model" in caught.value.message
+
+    # ...and everything that does not need a model still works.
+    sha = next(iter(api.documents({})["items"]))["sha1"]
+    api.add_tag(sha, {"tag": "readable"})
+    assert "readable" in api.document(sha)["tags"]
+    # Query params arrive from parse_qs, so the values are lists.
+    assert api.search({"q": ["body"]})["total"] == len(PDFS)
+    assert len(api.documents({})["items"]) == len(PDFS)
+
+
+def test_imports_are_on_by_default(archive):
+    assert _api(archive).config()["imports_enabled"] is True

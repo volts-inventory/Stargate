@@ -466,8 +466,25 @@ moves.
 
 ```bash
 stargate serve                                  # download only
-stargate serve --read-only --allow-restore      # the receiving end
+stargate serve --no-imports --allow-restore     # no model here; tags still yours
+stargate serve --read-only --allow-restore      # archive authored elsewhere
 ```
+
+### Three switches, not one
+
+| Flag | Refuses | Leaves working |
+| --- | --- | --- |
+| `--no-imports` | starting import runs | everything else — search, reading, **tagging** |
+| `--read-only` | every write: imports **and** tag edits | all reading |
+| `--allow-restore` | *(grants)* accepting an uploaded archive | — |
+
+**`--no-imports` is the one for a box with no model behind it.** No GPU, or no
+model server it can reach: it should not offer to start a run it can only fail,
+but nothing about a missing GPU requires freezing your tags. `--read-only` is
+the bigger hammer, for when the archive itself is authored elsewhere and a local
+edit would be destroyed by the next restore. Neither has ever restricted
+*reading* — search, browsing, opening PDFs, verify, stats and export are
+untouched by both.
 
 > [!NOTE]
 > `--allow-restore` is **separate from `--read-only`**, and the pair is the
