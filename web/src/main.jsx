@@ -12,6 +12,7 @@ import ImportPage from './pages/Import.jsx'
 import Runs from './pages/Runs.jsx'
 import RunDetail from './pages/RunDetail.jsx'
 import Verify from './pages/Verify.jsx'
+import Backup from './pages/Backup.jsx'
 import './styles.css'
 
 const client = new QueryClient({
@@ -40,6 +41,7 @@ createRoot(document.getElementById('root')).render(
             <Route path="/runs" element={<Runs />} />
             <Route path="/runs/:id" element={<RunDetail />} />
             <Route path="/verify" element={<Verify />} />
+            <Route path="/backup" element={<Backup />} />
             <Route path="*" element={<Navigate to="/" replace />} />
           </Route>
         </Routes>

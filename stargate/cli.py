@@ -11,11 +11,13 @@ import json
 import logging
 import os
 import sys
+import tempfile
 import time
 from typing import Callable, Dict, List, Optional
 
 from . import (
     __version__,
+    backup,
     browse as browse_mod,
     configfile,
     dedupe as dedupe_mod,
@@ -164,8 +166,11 @@ def _build_dispatcher(handlers: Dict[str, Callable[[argparse.Namespace], int]],
     if "verify" in handlers:
         vf = sub.add_parser("verify",
                             help="audit a previous run: source missing, output missing, sha drift")
-        vf.add_argument("input_dir", metavar="FOLDER",
-                        help="folder the import run read from")
+        vf.add_argument("input_dir", metavar="FOLDER", nargs="?", default="",
+                        help="folder the import run read from. OMIT IT to audit "
+                             "the outputs alone -- which is how you check an "
+                             "archive restored from a backup, where the sources "
+                             "were never copied and never should be")
         vf.add_argument("-o", "--output-dir", default=Config.output_dir,
                         help="directory the import run wrote to (default: %(default)s)")
         vf.add_argument("--manifest", default=Config.manifest,
@@ -285,6 +290,19 @@ def _build_dispatcher(handlers: Dict[str, Callable[[argparse.Namespace], int]],
                              "next to the package)")
         sv.add_argument("--read-only", action="store_true",
                         help="refuse every mutating request: no imports, no tag edits")
+        sv.add_argument("--no-imports", dest="imports_enabled",
+                        action="store_false",
+                        help="refuse to start import runs, but allow everything "
+                             "else -- tags included. For a box with no model "
+                             "behind it: --read-only would also freeze tagging, "
+                             "which nothing about a missing GPU requires")
+        sv.add_argument("--allow-restore", action="store_true",
+                        help="accept a whole archive uploaded to /api/restore, "
+                             "REPLACING this one. Independent of --read-only, and "
+                             "the pair is the point: a box serving an archive "
+                             "authored elsewhere refuses edits -- the next restore "
+                             "would destroy them anyway -- while still accepting "
+                             "the new archive from the machine that authors it")
         sv.add_argument("--token", default="",
                         help="bearer token accepted on API requests, for "
                              "scripts and curl; a person signs in instead, "
@@ -314,6 +332,62 @@ def _build_dispatcher(handlers: Dict[str, Callable[[argparse.Namespace], int]],
         sv.add_argument("--config", default=None, metavar="PATH",
                         help="INI file under [stargate] whose values become defaults")
         _apply_config_file(sv, argv or [])
+    if "backup" in handlers:
+        bk = sub.add_parser(
+            "backup",
+            help="write the whole archive to one file, for cloning it elsewhere")
+        bk.add_argument("-O", "--output", default="stargate-backup.tar.gz",
+                        metavar="FILE",
+                        help="where to write the backup ('-' for stdout, so it "
+                             "can be piped straight into another host's "
+                             "`stargate restore -`) (default: %(default)s)")
+        bk.add_argument("--manifest", default=Config.manifest,
+                        help="manifest of the archive to back up (default: %(default)s)")
+        bk.add_argument("--failures", default=Config.failures,
+                        help="failures CSV (default: %(default)s)")
+        bk.add_argument("-o", "--output-dir", default=Config.output_dir,
+                        help="directory holding the renamed PDFs (default: %(default)s)")
+        bk.add_argument("--index", default=Config.index, metavar="PATH",
+                        help="SQLite index path (default: derived from --manifest)")
+        bk.add_argument("--tags-file", default=None,
+                        help="tags CSV (default: derived from --manifest)")
+        bk.add_argument("--with-auth", action="store_true",
+                        help="include auth.json. Off by default: a password hash "
+                             "is not part of an archive's content, and a backup "
+                             "usually moves between deployments that each keep "
+                             "their own sign-in. Turn it on to clone a whole "
+                             "deployment rather than an archive")
+        bk.add_argument("--config", default=None, metavar="PATH",
+                        help="INI file under [stargate] whose values become defaults")
+        _apply_config_file(bk, argv or [])
+    if "restore" in handlers:
+        rs = sub.add_parser(
+            "restore",
+            help="replace this archive with one from a backup file")
+        rs.add_argument("source", metavar="FILE",
+                        help="backup to restore ('-' to read stdin)")
+        rs.add_argument("--manifest", default=Config.manifest,
+                        help="manifest to write (default: %(default)s)")
+        rs.add_argument("--failures", default=Config.failures,
+                        help="failures CSV to write (default: %(default)s)")
+        rs.add_argument("-o", "--output-dir", default=Config.output_dir,
+                        help="where the renamed PDFs go (default: %(default)s)")
+        rs.add_argument("--index", default=Config.index, metavar="PATH",
+                        help="SQLite index path (default: derived from --manifest)")
+        rs.add_argument("--tags-file", default=None,
+                        help="tags CSV (default: derived from --manifest)")
+        rs.add_argument("--force", action="store_true",
+                        help="replace an archive that is already here. Restoring "
+                             "is wholesale, not a merge, so without this a "
+                             "populated manifest stops the command rather than "
+                             "being overwritten")
+        rs.add_argument("--dry-run", action="store_true",
+                        help="print the backup's header and exit, touching nothing")
+        rs.add_argument("--with-auth", action="store_true",
+                        help="also restore auth.json when the backup carries one")
+        rs.add_argument("--config", default=None, metavar="PATH",
+                        help="INI file under [stargate] whose values become defaults")
+        _apply_config_file(rs, argv or [])
     if "undo" in handlers:
         un = sub.add_parser("undo", help="delete files copied during a previous run")
         un.add_argument("-o", "--output-dir", default=Config.output_dir,
@@ -499,7 +573,8 @@ def _undo(args: argparse.Namespace) -> int:
 
 def _verify(args: argparse.Namespace) -> int:
     _require_archive(args.manifest)
-    _require_input_dir(args.input_dir)
+    if args.input_dir:
+        _require_input_dir(args.input_dir)
     report = verify_mod.audit(args.manifest, args.input_dir, args.output_dir)
     if args.json_out:
         print(json.dumps(report, indent=2))
@@ -691,6 +766,8 @@ def _serve(args: argparse.Namespace) -> int:
         tags_file=args.tags_file or "",
         static_dir=static_dir,
         read_only=args.read_only,
+        allow_restore=args.allow_restore,
+        imports_enabled=args.imports_enabled,
         token=args.token,
         allow_hosts=list(args.allow_hosts or []),
         allow_origins=list(args.allow_origins or []),
@@ -713,7 +790,82 @@ def _query(args: argparse.Namespace) -> int:
     return 0 if hits else 1
 
 
+def _backup_layout(args: argparse.Namespace) -> "backup.Layout":
+    """The five archive paths, as this invocation names them."""
+    return backup.Layout(
+        manifest=args.manifest,
+        failures=getattr(args, "failures", "") or "",
+        tags=getattr(args, "tags_file", None) or tags_mod.default_path(args.manifest),
+        index=getattr(args, "index", "") or search.default_db_path(args.manifest) or "",
+        output_dir=args.output_dir,
+    )
+
+
+def _backup(args: argparse.Namespace) -> int:
+    layout = _backup_layout(args)
+    if not os.path.exists(layout.manifest):
+        raise SystemExit(ARCHIVE_HINT)
+    try:
+        if args.output == "-":
+            # To a pipe, which is why `write` streams: `stargate backup -o - |
+            # ssh box 'stargate restore -'` never lands the archive on either
+            # disk as a whole file.
+            meta = backup.write(layout, sys.stdout.buffer, with_auth=args.with_auth)
+        else:
+            with open(args.output, "wb") as fh:
+                meta = backup.write(layout, fh, with_auth=args.with_auth)
+    except (backup.BackupError, OSError) as exc:
+        raise SystemExit(f"backup failed: {exc}") from None
+    if args.output != "-":
+        size = os.path.getsize(args.output)
+        print(f"wrote {args.output} ({meta['documents']} document(s), "
+              f"{size / 1e6:.1f} MB)", file=sys.stderr)
+    return 0
+
+
+def _restore(args: argparse.Namespace) -> int:
+    layout = _backup_layout(args)
+    spooled = ""
+    try:
+        if args.source == "-":
+            fd, spooled = tempfile.mkstemp(prefix="stargate-restore-")
+            os.close(fd)
+            backup.spool(sys.stdin.buffer, spooled)
+            source = spooled
+        else:
+            source = args.source
+        if not os.path.exists(source):
+            raise SystemExit(f"no such backup: {source}")
+        meta = backup.peek(source)
+        if args.dry_run:
+            print(json.dumps(meta, indent=2, sort_keys=True))
+            return 0
+        if os.path.exists(layout.manifest) and not args.force:
+            raise SystemExit(
+                f"{layout.manifest} already exists and restoring REPLACES it "
+                f"wholesale.\nRe-run with --force if that is what you want, or "
+                f"back this one up first:\n  stargate backup -O before-restore.tar.gz")
+        meta = backup.restore(layout, source, with_auth=args.with_auth)
+    except backup.BackupError as exc:
+        raise SystemExit(f"restore failed: {exc}") from None
+    finally:
+        if spooled:
+            try:
+                os.remove(spooled)
+            except OSError:
+                pass
+    print(f"restored {meta.get('documents', 0)} document(s) from a backup made "
+          f"by stargate {meta.get('stargate_version', '?')}", file=sys.stderr)
+    # Naming the check is the point: a restore that says "done" proves nothing,
+    # and this is the command that does. The source folder is omitted on
+    # purpose -- it never travelled.
+    print(f"verify it:  stargate verify -o {layout.output_dir}", file=sys.stderr)
+    return 0
+
+
 HANDLERS: Dict[str, Callable[[argparse.Namespace], int]] = {
+    "backup": _backup,
+    "restore": _restore,
     "import": _import_docs,
     "watch": _watch,
     "undo": _undo,

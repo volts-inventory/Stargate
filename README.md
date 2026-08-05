@@ -48,6 +48,7 @@ $ stargate query "remote viewing"
 - [How it works](#how-it-works)
 - [Subcommands](#subcommands)
 - [Web app](#web-app)
+- [Backup and restore](#backup-and-restore)
 - [Configuration](#configuration)
 - [FAQ](#faq)
 - [License](#license)
@@ -181,7 +182,7 @@ A subcommand is always required — there is no implicit default. Run
 | [`import`](#import) `<folder>` | Read PDFs from a folder, rename with the LLM, write copies to `--output-dir` |
 | `watch` `<folder>` | Same as `import`, but loop forever and pick up new drops (`--interval` / `--once` / `--iterations`) |
 | `query` `<term>` | Full-text search the SQLite index; exits non-zero on no match |
-| `verify` `<folder>` | Audit a run: missing sources/outputs, SHA drift, CAS drift, unreadable files |
+| `verify` `[folder]` | Audit a run: missing sources/outputs, SHA drift, CAS drift, unreadable files. Omit the folder to audit the outputs alone |
 | `undo` | Delete everything a run produced and prune the manifest |
 | `stats` | Status / model / category / error breakdown of a manifest |
 | `info` `<token>` | Full record for one document by sha1 prefix or source filename |
@@ -189,6 +190,8 @@ A subcommand is always required — there is no implicit default. Run
 | `export` | Render the manifest as `json` / `jsonl` / `md` |
 | `browse` | Render a self-contained, filterable HTML index of the archive |
 | [`serve`](#web-app) | Run the local web app: JSON API + React UI over the archive |
+| [`backup`](#backup-and-restore) | Write the whole archive to one file — manifest, index, tags, PDFs, CAS |
+| [`restore`](#backup-and-restore) `<file>` | Replace this archive with one from a backup |
 | `dedupe` `<folder>` | Find (and with `--apply`, delete) duplicate PDFs by sha1 |
 | `set-provider` `<name>` | Persist an AI backend + model choice into `.stargaterc` |
 
@@ -239,14 +242,17 @@ $ stargate import in/ --events - | jq -r 'select(.event=="row") | "\(.done)/\(.t
 ```bash
 stargate query "iran AND contra" --limit 5     # FTS5 syntax when supported
 stargate verify in/ -o ./final --json          # audit; exit 1 on any drift
+stargate verify -o ./final                      # outputs only — no source folder
 stargate undo --dry-run                         # list what undo would delete
 ```
 
 `query` reads only the SQLite index (instant, never touches the model) and exits non-zero
 when there are no matches — or with a friendly hint if nothing has been imported yet. `verify`
 re-hashes every file and reports source-missing, output-missing, SHA drift, CAS payload drift,
-and unreadable files. `undo` deletes exactly what a run produced; your originals are never
-touched.
+and unreadable files. **The source folder is optional**: leave it off and the audit covers the
+outputs alone, which is how you check an archive [restored from a
+backup](#backup-and-restore), where the sources were never copied and never should be. `undo`
+deletes exactly what a run produced; your originals are never touched.
 
 ## Web app
 
@@ -397,6 +403,107 @@ writes `web/dist`, which is exactly where `serve` looks (override with `--static
 Without a build, `serve` still answers every API route and the page tells you how to
 build the UI.
 
+## Backup and restore
+
+An archive is not one file, which is the whole reason these commands exist. It
+is a manifest, a full-text index, a tags file, a failures file, and an output
+directory that quietly holds three more things — the renamed PDFs, the
+content-addressed store, and the `by-title` symlinks into it. Copying "the PDFs"
+gets you none of the rest; copying four of the five gets you an archive that
+looks fine until you search it.
+
+```bash
+stargate backup -O stargate-backup.tar.gz     # everything, one file
+stargate restore stargate-backup.tar.gz       # replace this archive with it
+stargate verify -o ./final                     # prove it arrived intact
+```
+
+> [!IMPORTANT]
+> **The index is the part worth backing up.** `manifest.csv` records only
+> `source, renamed, sha1, category, model, status`. The *text* of every document
+> lives in the FTS5 index and nowhere else, put there by the model at import
+> time — so the index is not a cache you can regenerate. Rebuilding it means
+> running the model over every PDF again. A copy that drops it looks complete
+> and answers every search with nothing.
+
+**A backup is portable, not just a copy.** Names inside the tar are fixed, so the
+machine that keeps its archive at `./manifest.csv` and `./final` can hand it to
+one that wants `/data/manifest.csv` and `/data/documents`. The restore writes to
+whatever *that* host is configured to use.
+
+**Restoring is wholesale, not a merge.** Two archives imported separately have
+different manifests over possibly-overlapping content, and no rule would be right
+for both "the same archive, newer" and "somebody else's archive". So `restore`
+refuses to overwrite a populated manifest without `--force`, and the unpack
+happens beside the archive and only then moves anything — a cut connection, a
+full disk or a bad member leaves what you have exactly where it was.
+
+**`auth.json` stays out by default.** A password hash is not part of an archive's
+content, and a backup usually moves between deployments that each keep their own
+sign-in. `--with-auth` includes it, for cloning a whole server rather than an
+archive.
+
+Sources do not travel, and should not: `import` only ever read them. That is why
+`verify` takes the folder as an *optional* argument — omit it and the audit
+covers outputs alone, which is the permanent and correct state of a restored
+clone.
+
+### Piping it straight across
+
+`-O -` writes to stdout and `restore -` reads stdin, so an archive can move
+between two machines without landing as a whole file on either:
+
+```bash
+stargate backup -O - | ssh archive-box 'cd /srv/stargate && stargate restore - --force'
+```
+
+### From the browser
+
+The **Backup** page does both ends. The download streams as it is built, so
+nothing waits for a multi-gigabyte archive to be packed first; the upload is
+written to a temp file beside the archive and unpacked there before anything
+moves.
+
+```bash
+stargate serve                                  # download only
+stargate serve --no-imports --allow-restore     # no model here; tags still yours
+stargate serve --read-only --allow-restore      # archive authored elsewhere
+```
+
+### Three switches, not one
+
+| Flag | Refuses | Leaves working |
+| --- | --- | --- |
+| `--no-imports` | starting import runs | everything else — search, reading, **tagging** |
+| `--read-only` | every write: imports **and** tag edits | all reading |
+| `--allow-restore` | *(grants)* accepting an uploaded archive | — |
+
+**`--no-imports` is the one for a box with no model behind it.** No GPU, or no
+model server it can reach: it should not offer to start a run it can only fail,
+but nothing about a missing GPU requires freezing your tags. `--read-only` is
+the bigger hammer, for when the archive itself is authored elsewhere and a local
+edit would be destroyed by the next restore. Neither has ever restricted
+*reading* — search, browsing, opening PDFs, verify, stats and export are
+untouched by both.
+
+> [!NOTE]
+> `--allow-restore` is **separate from `--read-only`**, and the pair is the
+> point. A box that serves an archive authored on another machine wants to
+> refuse edits — tags live in `tags.csv` *inside* the archive, so a tag added
+> there is destroyed by the next restore anyway — while still accepting the new
+> archive from the machine that does the authoring.
+>
+> Exempting restore from `--read-only` instead would make the read-only badge a
+> lie and let anyone signed in replace the archive. Requiring write mode for it
+> would make the arrangement impossible. So it is off by default and
+> independent.
+
+That pair is what makes "author it where the GPU is, serve it where the box is"
+work: import on a machine that can run the model, press **Download backup**, then
+upload it on the box that only ever serves. See [Serving it on your
+LAN](#serving-it-on-your-lan) for the sign-in that guards the receiving end —
+restoring is destructive, so it should never be reachable without one.
+
 ## Configuration
 
 Persist defaults in an INI file under a `[stargate]` section, found at `./.stargaterc` then
@@ -437,6 +544,19 @@ where `factory(cfg)` returns an object exposing `transcribe(image_paths) -> str`
 non-loopback, since that is where your document text would be sent.
 
 ## FAQ
+
+**Can I move an archive to another machine?**
+Yes — `stargate backup -O archive.tar.gz` on one, `stargate restore archive.tar.gz`
+on the other, then `stargate verify -o ./final` to prove every file arrived. See
+[Backup and restore](#backup-and-restore). Do not just copy `final/`: the text of
+every document lives in the search index, not in the manifest or the PDFs' names,
+so a copy that misses it answers every search with nothing.
+
+**Can the Pi/NAS serve an archive my laptop imports?**
+That is what `--read-only --allow-restore` is for. The laptop runs the model and
+produces backups; the always-on box serves the archive and accepts new ones,
+while refusing edits — a tag added there would be destroyed by the next restore
+anyway. Details in [Backup and restore](#backup-and-restore).
 
 **Are my original PDFs safe?**
 Yes. `import` only ever *reads* the source folder and writes **copies** into `--output-dir`.

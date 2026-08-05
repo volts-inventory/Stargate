@@ -91,6 +91,30 @@ export const api = {
   folders: (params) => request(`/api/folders${query(params)}`),
   runs: () => request('/api/runs'),
   run: (id) => request(`/api/runs/${encodeURIComponent(id)}`),
+  backupMeta: (params) => request(`/api/backup/meta${query(params)}`),
+
+  /** The URL the browser downloads a backup from.
+   *
+   * Deliberately a link target rather than a fetch: the response is a chunked
+   * tarball that can run to gigabytes, and pulling it through fetch would
+   * buffer the whole archive in the tab before a byte reached disk. Handing
+   * the URL to the browser streams it to a file the way any other download
+   * works, with a progress indicator we do not have to build.
+   */
+  backupUrl: (params) => withToken(`/api/backup${query(params)}`),
+
+  /** Upload a backup, replacing this host's archive.
+   *
+   * The body is the file itself rather than multipart/form-data: there is
+   * exactly one part, and a raw octet-stream keeps the server side a
+   * spool-to-disk loop instead of a multipart parser it would have to grow.
+   */
+  restore: (file, params) =>
+    request(`/api/restore${query(params)}`, {
+      method: 'POST',
+      body: file,
+      headers: { 'Content-Type': 'application/gzip' },
+    }),
 
   addTag: (docToken, tag) =>
     request(`/api/documents/${encodeURIComponent(docToken)}/tags`, {
