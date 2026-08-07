@@ -19,3 +19,8 @@ failures.csv
 tags.csv
 final/
 .stargaterc
+
+# Claude Code: share agents/commands/skills/settings.json across the team;
+# keep only per-machine local state out of git.
+.claude/settings.local.json
+.claude/worktrees/
