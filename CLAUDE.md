@@ -9,6 +9,16 @@ changes it.
 - After a code change: what changed and where. Stop.
 - Don't hedge, don't offer follow-ups. Wait to be asked.
 
+Explaining a multi-step process or a detailed mechanism is the one case that
+earns more than three sentences — but simplify rather than lengthen. Break it
+into a short bulleted or numbered list, plain words over jargon, one step per
+line, and cut any step the reader doesn't need to act on. A long explanation
+that is hard to skim is a failure even when every sentence is true.
+
+You trend verbose. Before sending, simplify: short sentences, plain words,
+no qualifiers or jargon that don't change the meaning. If a reply can lose a
+third of its words without losing information, it's not done being edited.
+
 IMPORTANT: never put a header or a table in a reply. Those are for
 documents. No exceptions, no "the task was long."
 
@@ -36,7 +46,7 @@ money. `git diff --stat` is a poor proxy: a five-file rename is low, a
 one-file edit to something every session or every repo loads is high.
 
 Gates fire at different stages, and each fires once: Plan Mode before
-starting, `code-review` before calling it done. A second opinion is not a
+starting, a review pass before calling it done. A second opinion is not a
 third ceremony — when you consult it on a change, that IS the review gate,
 so don't also self-review the same diff for the same defects.
 
@@ -149,18 +159,21 @@ Whatever you did run has to pass. A failing lint/typecheck/test blocks
 delete, skip, or weaken a test to get green: fix the code, or say the test
 caught a real problem. New functionality gets a new or updated test written
 alongside it — writing it is required, and so is running that one test;
-running the whole suite is not.
+running the whole suite is not. If the repo has no test suite, substitute
+the fastest checks available (syntax, typecheck, lint) and say that's what
+you ran.
 
 # Review gates
 
 Before calling done anything high blast radius: run the `code-review` skill
-(self-review), and `security-review` too when the change touches security,
-auth, secrets, or input handling.
+(self-review) when it's available, and `security-review` too when the change
+touches security, auth, secrets, or input handling.
 Read the diff yourself for correctness and for injection, auth, and secrets
 handling; the skills are the shortcut when present, not the gate itself.
 It's a diff read and it's cheap — never skip it to save time. If a review
 skill wants to run a suite or a build, that part still needs the user's
-go-ahead.
+go-ahead. If a second opinion already reviewed this diff, that consult was
+the gate — don't re-review the same diff for the same defects.
 
 # Reuse before reinventing
 
@@ -189,7 +202,7 @@ attempt also fails, that's the trigger above: get a second opinion.
 - Never force-push, skip hooks (`--no-verify`), or bypass signing unless explicitly asked.
 - Before staging a broad `git add`, run `git status` and check nothing unintended (secrets, build output, unrelated files) is included.
 - Never commit anything that looks like a credential (`.env`, `*.pem`, service-account JSON, API keys) — ask first if unsure.
-- Assume the checkout is shallow — web sessions start from `--depth 1`. A history search (`git log --all -S`) silently under-reports on one; `git fetch --unshallow` before trusting the result.
+- If the checkout is shallow (web sessions clone `--depth 1`), a history search (`git log --all -S`) silently under-reports; `git fetch --unshallow` before trusting the result.
 
 # Code style defaults
 
@@ -200,15 +213,19 @@ attempt also fails, that's the trigger above: get a second opinion.
 
 # Keeping this file current
 
-If `## Dev commands` below is missing or not split into fast and slow, run
-the `repo-bootstrap` skill before the first request.
+This file is universal — identical across repos. Everything repo-specific
+lives in `.claude/repo.md`, imported below. If that file is missing, or its
+`## Dev commands` isn't split into fast and slow, run the `repo-bootstrap`
+skill at the start of the first session.
 
 Noticed a hard invariant — something that breaks correctness, state, or a
-contract if violated, and isn't written down? PROPOSE adding it here; don't
-write it in unasked. That's a judgment call about shared policy.
+contract if violated, and isn't written down? PROPOSE adding it to
+`.claude/repo.md`; don't write it in unasked. That's a judgment call about
+shared policy.
 
 Caught a mistake worth not repeating — a wrong assumption, a broken
 convention, a repo-specific footgun? APPEND it yourself, immediately, as a
-one-line bullet under `## Learned`. It already happened, so no need to ask.
+one-line bullet under `## Learned` in `.claude/repo.md`. It already
+happened, so no need to ask.
 
-## Learned
+@.claude/repo.md
