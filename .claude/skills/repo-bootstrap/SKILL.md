@@ -1,13 +1,13 @@
 ---
 name: repo-bootstrap
-description: Record this repo's build/lint/test commands into CLAUDE.md, split into fast and slow. Use when CLAUDE.md has no "## Dev commands" section, or has one that is not split into fast and slow — the Verification rule depends on that split existing.
-disable-model-invocation: true
+description: Records a repo's real build/lint/test commands into .claude/repo.md, split into fast and slow. Use at the start of the first session in any repo where .claude/repo.md is missing, or where its "## Dev commands" section is absent or not split into fast and slow — the Verification rule in CLAUDE.md depends on that split existing.
 ---
 
 # Repo bootstrap
 
-Run this once per repo. It is finished when `## Dev commands` exists and is
-split into fast and slow.
+Run this once per repo. It is finished when `.claude/repo.md` exists with a
+`## Dev commands` section split into fast and slow, and a `## Learned`
+heading (may be empty).
 
 ## Why the split matters
 
@@ -20,7 +20,9 @@ finished, not a bootstrap that was skipped.
 
 1. Find the repo's real commands. Check README, CONTRIBUTING, Makefile,
    `package.json` scripts, `pyproject.toml`, CI config.
-2. Record them verbatim under `## Dev commands` in CLAUDE.md.
+2. Record them verbatim under `## Dev commands` in `.claude/repo.md`. Start
+   the file with a header noting it is per-repo and must not be copied to
+   other repos.
 3. Split into:
    - **Fast** — safe to run unprompted after a change. Syntax checks,
      typechecks, single-file or single-test runs, lint.
@@ -31,6 +33,8 @@ finished, not a bootstrap that was skipped.
 5. Include the single-test / single-file invocation under Fast. Verification
    requires running the one test covering a change, so that command has to
    be written down.
+6. Add an empty `## Learned` heading at the bottom — other rules append
+   repo-specific lessons under it.
 
 ## Getting the invocation right
 
